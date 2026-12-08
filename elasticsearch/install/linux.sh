@@ -14,81 +14,33 @@ set -euo pipefail
 ASSUME_YES=false
 [[ "${1:-}" == "--yes" || "${1:-}" == "-y" ]] && ASSUME_YES=true
 
-# ---------------------------------------------------------------- helpers ----
+# ------------------------------------------------------------ load library ----
+# Works both from a checkout (./elasticsearch/install/linux.sh) and when piped
+# from curl, where there is no local file and the library is fetched instead.
 
-ask() { # ask VAR "Prompt" [default]
-  local var="$1" prompt="$2" default="${3:-}" reply=""
-  if $ASSUME_YES; then
-    reply="$default"
-  else
-    if [[ -n "$default" ]]; then
-      read -r -p "$prompt [$default]: " reply || true
-    else
-      read -r -p "$prompt (blank = skip): " reply || true
-    fi
-    reply="${reply:-$default}"
-  fi
-  printf -v "$var" '%s' "$reply"
-}
+REPO_RAW_URL="${ES_AUTOMATIONS_RAW_URL:-https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main}"
+LIB_REL="libs/linux/common.sh"
+SCRIPT_DIR=""
+[[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]] && SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-confirm() { # confirm "Question" default(y|n)
-  local q="$1" default="${2:-n}" reply=""
-  if $ASSUME_YES; then reply="$default"; else
-    read -r -p "$q [$default]: " reply || true
-    reply="${reply:-$default}"
-  fi
-  [[ "$reply" =~ ^[Yy] ]]
-}
-
-section() { printf '\n==== %s ====\n' "$1"; }
-info()    { printf '  %s\n' "$1"; }
-die()     { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
-
-# "a, b" -> [ "a", "b" ]   (YAML flow list of quoted strings)
-quoted_list() {
-  local out="" item
-  IFS=',' read -ra items <<<"$1"
-  for item in "${items[@]}"; do
-    item="$(echo "$item" | xargs)"
-    [[ -n "$item" ]] && out+="${out:+, }\"$item\""
-  done
-  echo "[ $out ]"
-}
-
-# "master, data" -> [ master, data ]
-bare_list() {
-  local out="" item
-  IFS=',' read -ra items <<<"$1"
-  for item in "${items[@]}"; do
-    item="$(echo "$item" | xargs)"
-    [[ -n "$item" ]] && out+="${out:+, }$item"
-  done
-  echo "[ $out ]"
-}
+if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/../../$LIB_REL" ]]; then
+  # shellcheck source=../../libs/linux/common.sh
+  source "$SCRIPT_DIR/../../$LIB_REL"
+else
+  LIB_SRC="$(curl -fsSL "$REPO_RAW_URL/$LIB_REL")" \
+    || { echo "ERROR: could not download $REPO_RAW_URL/$LIB_REL" >&2; exit 1; }
+  source /dev/stdin <<<"$LIB_SRC"
+fi
 
 YML_LINES=()
 add_yml() { [[ -n "$2" ]] && YML_LINES+=("$1: $2"); return 0; }
 
-sha_check() {
-  if command -v shasum >/dev/null 2>&1; then shasum -a 512 -c "$1"
-  elif command -v sha512sum >/dev/null 2>&1; then sha512sum -c "$1"
-  else die "Neither shasum nor sha512sum found; cannot verify download."; fi
-}
-
 # ------------------------------------------------------------- preflight ----
 
-[[ "$(uname -s)" == "Linux" ]] || die "This script is for Linux only."
-[[ $EUID -ne 0 ]] || die "Elasticsearch refuses to run as root. Run this script as a regular user (sudo is requested only when needed)."
-
-case "$(uname -m)" in
-  x86_64)        ARCH="x86_64" ;;
-  aarch64|arm64) ARCH="aarch64" ;;
-  *) die "Unsupported architecture: $(uname -m)" ;;
-esac
-
-for tool in wget tar; do
-  command -v "$tool" >/dev/null 2>&1 || die "'$tool' is required but not installed."
-done
+require_linux
+require_non_root
+ARCH="$(detect_arch)"
+require_tools wget tar curl
 
 # --------------------------------------------------------- 1. install ----
 
