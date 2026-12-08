@@ -58,7 +58,7 @@ section "Locate installation"
 # Defaults recorded by install/linux.sh, if present.
 RECORD_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/es-automations/elasticsearch.env"
 R_ES_HOME="" R_INSTALL_DIR="" R_ARCHIVE="" R_ES_PATH_CONF="" R_PATH_DATA="" R_PATH_LOGS=""
-R_SYSCTL_FILE="" R_LIMITS_FILE="" R_PID_FILE="" R_SERVICE_NAME=""
+R_SYSCTL_FILE="" R_LIMITS_FILE="" R_PID_FILE="" R_SERVICE_NAME="" R_JOINED=""
 if [[ -f "$RECORD_FILE" ]]; then
   read_install_record "$RECORD_FILE"
   info "Found install record: $RECORD_FILE"
@@ -90,11 +90,71 @@ info "Config:   $CONF_DIR"
 info "Data:     $PATH_DATA"
 info "Logs:     $PATH_LOGS"
 
-# ---------------------------------------------------------- 2. stop ----
+# ----------------------------------------------------- 2. drain ----
 
-section "Stop Elasticsearch"
+section "Drain this node from its cluster"
 SERVICE_NAME=""
 if has_systemd; then SERVICE_NAME="$(find_service "$ES_HOME" "$R_SERVICE_NAME")"; fi
+PID_FILE="${R_PID_FILE:-$ES_HOME/elasticsearch.pid}"
+PIDS="$(find_es_pids "$ES_HOME" "$PID_FILE")"
+DRAINED=false
+NODE_NAME=""
+
+if [[ -z "${PIDS// /}" ]]; then
+  info "The node is not running, so there is nothing to drain."
+  info "If it belonged to a multi-node cluster, its shard copies are unavailable until replicas are rebuilt elsewhere."
+else
+  info "If this node belongs to a multi-node cluster, move its shards to the other nodes BEFORE stopping it."
+  info "Otherwise the cluster loses shard copies (yellow/red) until they are rebuilt. Skip this for a single-node install."
+  DRAIN_DEFAULT="n"
+  [[ "$R_JOINED" == "true" ]] && DRAIN_DEFAULT="y"
+  if confirm "Check the cluster and drain this node first?" "$DRAIN_DEFAULT"; then
+    HTTP_PORT="$(yml_get "$YML" http.port)"; HTTP_PORT="${HTTP_PORT:-9200}"
+    ask ES_API_URL "Cluster URL (any node)" "https://localhost:$HTTP_PORT"
+    CA_DEFAULT=""
+    [[ -f "$CONF_DIR/certs/http_ca.crt" ]] && CA_DEFAULT="$CONF_DIR/certs/http_ca.crt"
+    ask ES_API_CACERT "CA certificate (blank = skip TLS verification)" "$CA_DEFAULT"
+    ask ES_API_USER "Username" "elastic"
+    ask_secret ES_API_PASS "Password for $ES_API_USER"
+    if [[ -z "$ES_API_PASS" ]]; then
+      info "No password given; skipping the drain."
+    else
+      NODE_NAME="$(yml_get "$YML" node.name)"
+      [[ -n "$NODE_NAME" ]] || NODE_NAME="$(hostname -s)"
+      ask NODE_NAME "This node's name (node.name)" "$NODE_NAME"
+      NODES_OUT="$(es_api GET "/_cat/nodes?h=name,node.role" 2>&1 || true)"
+      if [[ -z "$NODES_OUT" || "$NODES_OUT" == *'"error"'* || "$NODES_OUT" == *"curl:"* ]]; then
+        info "Could not query the cluster (check URL, CA and credentials); skipping the drain."
+      else
+        NODE_COUNT="$(printf '%s\n' "$NODES_OUT" | grep -c . || true)"
+        NODE_ROLE="$(printf '%s\n' "$NODES_OUT" | awk -v n="$NODE_NAME" '$1 == n { print $2 }')"
+        info "The cluster has $NODE_COUNT node(s)."
+        if [[ "$NODE_COUNT" -le 1 ]]; then
+          info "Single-node cluster: there is nowhere to move shards, nothing to drain."
+        elif [[ -z "$NODE_ROLE" ]]; then
+          info "No node named '$NODE_NAME' in the cluster; check node.name. Skipping the drain."
+        else
+          if [[ "$NODE_ROLE" == *m* ]]; then
+            info "'$NODE_NAME' is master-eligible. Remove master-eligible nodes ONE AT A TIME and keep a majority."
+            info "If only two master-eligible nodes remain, first run: POST /_cluster/voting_config_exclusions?node_names=$NODE_NAME"
+          fi
+          if confirm "Drain '$NODE_NAME' now (exclude it from shard allocation and wait for relocation)?" "y"; then
+            if es_drain_node "$NODE_NAME"; then
+              DRAINED=true
+              info "'$NODE_NAME' holds no shards and is safe to stop."
+            else
+              confirm "The drain did not finish. Stop and uninstall anyway?" "n" || die "Aborted; the node is still running. The allocation exclusion for '$NODE_NAME' stays set."
+            fi
+          fi
+        fi
+      fi
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------- 3. stop ----
+
+section "Stop Elasticsearch"
 if [[ -n "$SERVICE_NAME" ]]; then
   info "Found systemd service: $SERVICE_NAME"
   if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
@@ -103,7 +163,6 @@ if [[ -n "$SERVICE_NAME" ]]; then
   fi
 fi
 
-PID_FILE="${R_PID_FILE:-$ES_HOME/elasticsearch.pid}"
 PIDS="$(find_es_pids "$ES_HOME" "$PID_FILE")"
 if [[ -n "${PIDS// /}" ]]; then
   info "Running process(es): $PIDS"
@@ -113,7 +172,7 @@ else
   info "No running Elasticsearch process found."
 fi
 
-# ----------------------------------------------------- 3. what to remove ----
+# ----------------------------------------------------- 4. what to remove ----
 
 section "What to remove"
 info "Data, logs and config are kept unless you say yes."
@@ -219,3 +278,9 @@ if [[ ! -d "$ES_HOME" && -f "$RECORD_FILE" ]]; then
 fi
 
 section "Done"
+
+if $DRAINED; then
+  info "The allocation exclusion for '$NODE_NAME' is still set in the cluster. It is harmless, but clear it"
+  info "(from any remaining node) if you will reuse that node name:"
+  info "  PUT /_cluster/settings {\"persistent\":{\"cluster.routing.allocation.exclude._name\":null}}"
+fi

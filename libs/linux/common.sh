@@ -226,7 +226,8 @@ find_service() {
 }
 
 # write_systemd_unit NAME ES_HOME RUN_USER NOFILE NPROC MEMLOCK
-# Reads optional ES_PATH_CONF, ES_JAVA_HOME, ES_TMPDIR from the environment.
+# Reads optional ES_PATH_CONF, ES_JAVA_HOME, ES_TMPDIR and ES_EXEC_ARGS (extra
+# arguments appended to ExecStart) from the environment.
 # The unit sets its own limits (limits.d is ignored by systemd services).
 write_systemd_unit() {
   local name="$1" home="$2" user="$3" nofile="${4:-65535}" nproc="${5:-4096}" memlock="${6:-}"
@@ -249,7 +250,7 @@ write_systemd_unit() {
     [[ -n "${ES_PATH_CONF:-}" ]] && echo "Environment=\"ES_PATH_CONF=$ES_PATH_CONF\""
     [[ -n "${ES_JAVA_HOME:-}" ]] && echo "Environment=\"ES_JAVA_HOME=$ES_JAVA_HOME\""
     [[ -n "${ES_TMPDIR:-}" ]]    && echo "Environment=\"ES_TMPDIR=$ES_TMPDIR\""
-    echo "ExecStart=$home/bin/elasticsearch"
+    echo "ExecStart=$home/bin/elasticsearch${ES_EXEC_ARGS:+ $ES_EXEC_ARGS}"
     echo "StandardOutput=journal"
     echo "StandardError=inherit"
     echo "LimitNOFILE=$nofile"
@@ -812,4 +813,83 @@ agent_collect_flags() {
     standalone) : ;;
     *) die "Unknown mode: $mode" ;;
   esac
+}
+
+# ----------------------------------------------- Elasticsearch cluster helpers ----
+
+# es_api METHOD PATH [JSON_BODY]
+# Uses ES_API_URL, ES_API_USER, ES_API_PASS and ES_API_CACERT (blank = skip TLS
+# verification). Credentials go through curl's stdin config, not the command line.
+es_api() {
+  local method="$1" path="$2" body="${3:-}" user pass
+  local args=(-sS --max-time 30 -X "$method")
+  if [[ -n "${ES_API_CACERT:-}" ]]; then args+=(--cacert "$ES_API_CACERT"); else args+=(-k); fi
+  if [[ -n "$body" ]]; then args+=(-H 'Content-Type: application/json' -d "$body"); fi
+  user="$(printf '%s' "${ES_API_USER:-}" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  pass="$(printf '%s' "${ES_API_PASS:-}" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  printf 'user = "%s:%s"\n' "$user" "$pass" | curl -K - "${args[@]}" "${ES_API_URL:?}$path"
+}
+
+# wait_for_https PORT SECONDS -> 0 once https://localhost:PORT answers (any HTTP status)
+wait_for_https() {
+  local i code
+  for ((i = 0; i < $2; i += 3)); do
+    code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "https://localhost:$1" 2>/dev/null || true)"
+    [[ "$code" =~ ^[1-5][0-9][0-9]$ ]] && return 0
+    sleep 3
+  done
+  return 1
+}
+
+# check_enrollment_token TOKEN LOCAL_VERSION
+# Decodes the token (base64 JSON), warns on a version mismatch and checks that the
+# existing node(s) in it are reachable from this machine.
+check_enrollment_token() {
+  local json ver addrs a code reachable=false
+  json="$(printf '%s' "$1" | base64 -d 2>/dev/null || true)"
+  if [[ "$json" != *'"adr"'* ]]; then
+    info "WARNING: could not decode the enrollment token; it may be invalid or truncated."
+    return 0
+  fi
+  ver="$(printf '%s' "$json" | sed -n 's/.*"ver":"\([^"]*\)".*/\1/p')"
+  if [[ -n "$ver" && "$ver" != "$2" ]]; then
+    info "WARNING: the token comes from a $ver cluster but you are installing $2. Use matching versions."
+  fi
+  addrs="$(printf '%s' "$json" | grep -o '"adr":\[[^]]*\]' | grep -oE '[A-Za-z0-9._-]+:[0-9]+' || true)"
+  for a in $addrs; do
+    code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "https://$a" 2>/dev/null || true)"
+    if [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]; then
+      reachable=true; info "Reached existing node $a (HTTP $code)."
+    else
+      info "Cannot reach $a from this machine."
+    fi
+  done
+  if ! $reachable; then
+    info "WARNING: no node listed in the token is reachable. Check firewall rules / network routes (HTTP port 9200)."
+    confirm "Continue anyway?" "n" || die "Aborted. Fix connectivity, create a fresh token and re-run."
+  fi
+  return 0
+}
+
+# es_drain_node NODE_NAME -> exclude the node from shard allocation and wait until
+# no shard remains on it (ES_DRAIN_TIMEOUT seconds, default 1800). Needs es_api vars.
+es_drain_node() {
+  local name="$1" waited=0 out left
+  local limit="${ES_DRAIN_TIMEOUT:-1800}"
+  es_api POST /_flush >/dev/null 2>&1 || true
+  out="$(es_api PUT /_cluster/settings "{\"persistent\":{\"cluster.routing.allocation.exclude._name\":\"$name\"}}" 2>&1 || true)"
+  if [[ "$out" != *'"acknowledged":true'* ]]; then
+    info "Could not set the allocation exclusion: $out"
+    return 1
+  fi
+  info "Excluded '$name' from shard allocation; waiting for its shards to relocate..."
+  while :; do
+    out="$(es_api GET "/_cat/shards?h=node" 2>&1 || true)"
+    if [[ "$out" == *'"error"'* ]]; then info "Cluster API error: $out"; return 1; fi
+    left="$(printf '%s\n' "$out" | awk -v n="$name" '$1 == n' | wc -l | tr -d ' ')"
+    info "Shards still on '$name': $left"
+    [[ "$left" == "0" ]] && return 0
+    if (( waited >= limit )); then info "Timed out after ${limit}s."; return 1; fi
+    sleep 10; waited=$((waited + 10))
+  done
 }

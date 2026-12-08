@@ -90,23 +90,50 @@ fi
 
 # -------------------------------------------------- 3. elasticsearch.yml ----
 
+section "Cluster membership"
+info "Join an existing, security-enabled cluster as an additional node using an enrollment token."
+info "Create one on any existing node:  bin/elasticsearch-create-enrollment-token -s node  (valid 30 minutes, one per node)."
+info "You are asked for the token only right before the first start, so it cannot expire while you configure."
+if confirm "Join an existing cluster?" "n"; then JOIN=true; else JOIN=false; fi
+
 section "Node & cluster settings (elasticsearch.yml)"
-ask CLUSTER_NAME "cluster.name" "elasticsearch"
+if $JOIN; then
+  info "cluster.name MUST match the cluster you are joining (GET _cluster/health on an existing node shows it)."
+  CLUSTER_NAME=""
+  while [[ -z "$CLUSTER_NAME" ]]; do ask CLUSTER_NAME "cluster.name (required)" ""; done
+else
+  ask CLUSTER_NAME "cluster.name" "elasticsearch"
+fi
 ask NODE_NAME    "node.name" "$(hostname -s)"
 info "node.roles examples: master, data, ingest, ml, remote_cluster_client (comma separated). Blank = all roles."
 ask NODE_ROLES   "node.roles" ""
 ask PATH_DATA    "path.data" "$ES_HOME/data"
 ask PATH_LOGS    "path.logs" "$ES_HOME/logs"
 info "network.host: 127.0.0.1 is loopback-only. Any non-loopback value enables production bootstrap checks."
-ask NETWORK_HOST "network.host" "127.0.0.1"
+NETWORK_DEFAULT="127.0.0.1"
+if $JOIN; then
+  NETWORK_DEFAULT="0.0.0.0"
+  info "Joining a cluster needs a non-loopback address so the other nodes can reach this one on the transport port."
+fi
+ask NETWORK_HOST "network.host" "$NETWORK_DEFAULT"
+if $JOIN; then
+  case "$NETWORK_HOST" in
+    127.*|localhost|::1) info "WARNING: '$NETWORK_HOST' is loopback; other nodes will not be able to reach this node." ;;
+  esac
+fi
 ask HTTP_PORT    "http.port" "9200"
 ask TRANSPORT_PORT "transport.port" "9300"
-info "Multi-node only. Comma separated, e.g. host1:9300,host2:9300"
-ask SEED_HOSTS   "discovery.seed_hosts" ""
-info "First-time bootstrap of a NEW multi-node cluster only. Comma separated node names."
-ask INITIAL_MASTERS "cluster.initial_master_nodes" ""
-info "discovery.type: 'single-node' for a standalone node. Leave blank for the default (auto-configured when security is untouched)."
-ask DISCOVERY_TYPE "discovery.type" ""
+SEED_HOSTS="" INITIAL_MASTERS="" DISCOVERY_TYPE=""
+if $JOIN; then
+  info "discovery.seed_hosts, cluster.initial_master_nodes and discovery.type come from the enrollment token; not asked."
+else
+  info "Multi-node only. Comma separated, e.g. host1:9300,host2:9300"
+  ask SEED_HOSTS   "discovery.seed_hosts" ""
+  info "First-time bootstrap of a NEW multi-node cluster only. Comma separated node names."
+  ask INITIAL_MASTERS "cluster.initial_master_nodes" ""
+  info "discovery.type: 'single-node' for a standalone node. Leave blank for the default (auto-configured when security is untouched)."
+  ask DISCOVERY_TYPE "discovery.type" ""
+fi
 
 add_yml cluster.name "$CLUSTER_NAME"
 add_yml node.name "$NODE_NAME"
@@ -124,10 +151,11 @@ section "Security & memory settings"
 info "Security is ON by default and is auto-configured on first start (TLS certs + elastic password)."
 info "Do NOT set xpack.security.* here unless you must: any such setting makes Elasticsearch skip auto-configuration,"
 info "which then fails the 'Transport SSL must be enabled' bootstrap check on non-loopback hosts."
-if confirm "Disable security entirely (xpack.security.enabled: false)? Not recommended" "n"; then
+SECURITY_DISABLED=false
+if $JOIN; then
+  info "Security stays enabled: enrollment tokens only work with auto-configured, security-enabled clusters."
+elif confirm "Disable security entirely (xpack.security.enabled: false)? Not recommended" "n"; then
   SECURITY_DISABLED=true
-else
-  SECURITY_DISABLED=false
 fi
 info "bootstrap.memory_lock locks the heap in RAM to prevent swapping (needs memlock limit below)."
 ask MEMORY_LOCK "bootstrap.memory_lock (true/false)" ""
@@ -249,6 +277,7 @@ mkdir -p "$RECORD_DIR"
   [[ -n "$MEMLOCK" ]] && echo "MEMLOCK=$MEMLOCK"
   [[ -n "$MAX_MAP_COUNT" ]] && echo "MAX_MAP_COUNT=$MAX_MAP_COUNT"
   $SERVICE_ENABLED && echo "SERVICE_NAME=$SERVICE_NAME"
+  $JOIN && echo "JOINED=true"
   true
 } > "$RECORD_FILE"
 
@@ -257,21 +286,55 @@ mkdir -p "$RECORD_DIR"
 START_CMD="cd $ES_HOME && ./bin/elasticsearch"
 [[ -n "$ES_PATH_CONF" ]] && START_CMD="export ES_PATH_CONF=$ES_PATH_CONF; $START_CMD"
 [[ -n "$ES_JAVA_HOME" ]] && START_CMD="export ES_JAVA_HOME=$ES_JAVA_HOME; $START_CMD"
+$JOIN && START_CMD="$START_CMD --enrollment-token <TOKEN>"
+
+# Asks for the enrollment token just in time (it expires after 30 minutes).
+get_enrollment_token() {
+  info "Create a token on any node of the cluster you are joining (valid 30 minutes, one per node):"
+  info "  bin/elasticsearch-create-enrollment-token -s node"
+  ask_secret ENROLL_TOKEN "Enrollment token"
+  [[ -n "$ENROLL_TOKEN" ]] || die "An enrollment token is required to join a cluster. Create one and start later with: $START_CMD"
+  check_enrollment_token "$ENROLL_TOKEN" "$ES_VERSION"
+}
+
+join_next_steps() {
+  info "The node uses the cluster's existing 'elastic' password (no new one is generated)."
+  info "Verify it joined (from any machine that can reach it):"
+  info "  curl --cacert $CONF_DIR/certs/http_ca.crt -u elastic https://localhost:${HTTP_PORT:-9200}/_cat/nodes?v"
+  info "Shards are rebalanced onto the new node automatically; watch: GET _cat/health?v"
+}
 
 section "Start Elasticsearch"
 if $SERVICE_ENABLED; then
   # The unit carries its own limits, so it can start right away.
-  if confirm "Start the '$SERVICE_NAME' service now?" "y"; then
-    sudo systemctl start "$SERVICE_NAME"
-    info "Started. It will also start automatically at boot."
+  if $JOIN; then
+    if confirm "Join the cluster now? (starts the service once with your enrollment token)" "y"; then
+      get_enrollment_token
+      # The token is only needed for the first start; it is removed from the unit afterwards.
+      ES_EXEC_ARGS="--enrollment-token $ENROLL_TOKEN" write_systemd_unit "$SERVICE_NAME" "$ES_HOME" "$USER" "$NOFILE" "$NPROC" "$UNIT_MEMLOCK"
+      sudo systemctl start "$SERVICE_NAME"
+      info "Waiting for the node to start and enroll (up to 2 minutes)..."
+      if wait_for_https "${HTTP_PORT:-9200}" 120; then info "Node is up."
+      else info "WARNING: the node has not answered yet. Check: journalctl -u $SERVICE_NAME -n 50"; fi
+      write_systemd_unit "$SERVICE_NAME" "$ES_HOME" "$USER" "$NOFILE" "$NPROC" "$UNIT_MEMLOCK"
+      info "Removed the one-time enrollment token from the unit file."
+      join_next_steps
+    else
+      info "To join later, create a fresh token and run: $START_CMD"
+    fi
   else
-    info "Start later with: sudo systemctl start $SERVICE_NAME"
+    if confirm "Start the '$SERVICE_NAME' service now?" "y"; then
+      sudo systemctl start "$SERVICE_NAME"
+      info "Started. It will also start automatically at boot."
+    else
+      info "Start later with: sudo systemctl start $SERVICE_NAME"
+    fi
+    info "On first start the elastic password is printed to the logs. Or set one with:"
+    info "  $ES_HOME/bin/elasticsearch-reset-password -u elastic"
+    info "Enrollment token for Kibana:"
+    info "  $ES_HOME/bin/elasticsearch-create-enrollment-token -s kibana"
   fi
   info "Status: systemctl status $SERVICE_NAME      Logs: journalctl -u $SERVICE_NAME -f"
-  info "On first start the elastic password is printed to the logs. Or set one with:"
-  info "  $ES_HOME/bin/elasticsearch-reset-password -u elastic"
-  info "Enrollment token for Kibana:"
-  info "  $ES_HOME/bin/elasticsearch-create-enrollment-token -s kibana"
   exit 0
 fi
 
@@ -281,6 +344,7 @@ if $LIMITS_APPLIED; then
   info "System limits were changed. They only apply to new login sessions, so Elasticsearch is NOT started now."
   info "Reboot (or log out and back in), then start it with:"
   info "  $START_CMD"
+  if $JOIN; then info "Create a FRESH enrollment token right before starting (tokens last only 30 minutes)."; fi
   if $DISABLE_SWAP; then info "Note: 'swapoff -a' does not survive a reboot; remove swap entries from /etc/fstab to make it permanent."; fi
   if confirm "Reboot now?" "n"; then
     sudo reboot
@@ -290,23 +354,42 @@ fi
 
 if confirm "Start Elasticsearch now?" "y"; then
   ask RUN_MODE "Run mode (foreground/daemon)" "foreground"
+  ES_START_ARGS=()
+  if $JOIN; then
+    get_enrollment_token
+    ES_START_ARGS=(--enrollment-token "$ENROLL_TOKEN")
+  fi
   cd "$ES_HOME"
   if [[ "$RUN_MODE" == "daemon" ]]; then
     ask PID_FILE "PID file" "$ES_HOME/elasticsearch.pid"
     echo "PID_FILE=$PID_FILE" >> "$RECORD_FILE"
-    ./bin/elasticsearch -d -p "$PID_FILE"
+    ./bin/elasticsearch -d -p "$PID_FILE" ${ES_START_ARGS[@]+"${ES_START_ARGS[@]}"}
     info "Started in background (PID file: $PID_FILE). Logs: $PATH_LOGS"
     info "Stop with:  pkill -F $PID_FILE"
-    info "Daemon mode hides the generated password. Reset it with:"
-    info "  $ES_HOME/bin/elasticsearch-reset-password -u elastic"
-    info "Enrollment token for Kibana:"
-    info "  $ES_HOME/bin/elasticsearch-create-enrollment-token -s kibana"
+    if $JOIN; then
+      info "Waiting for the node to start and enroll (up to 2 minutes)..."
+      if wait_for_https "${HTTP_PORT:-9200}" 120; then info "Node is up."
+      else info "WARNING: the node has not answered yet. Check the logs in $PATH_LOGS"; fi
+      join_next_steps
+    else
+      info "Daemon mode hides the generated password. Reset it with:"
+      info "  $ES_HOME/bin/elasticsearch-reset-password -u elastic"
+      info "Enrollment token for Kibana:"
+      info "  $ES_HOME/bin/elasticsearch-create-enrollment-token -s kibana"
+    fi
   else
-    info "Running in foreground. The elastic password and enrollment token print on first start."
-    exec ./bin/elasticsearch
+    if $JOIN; then
+      info "Running in foreground and enrolling. In another terminal, verify with:"
+      info "  curl --cacert $CONF_DIR/certs/http_ca.crt -u elastic https://localhost:${HTTP_PORT:-9200}/_cat/nodes?v"
+    else
+      info "Running in foreground. The elastic password and enrollment token print on first start."
+    fi
+    exec ./bin/elasticsearch ${ES_START_ARGS[@]+"${ES_START_ARGS[@]}"}
   fi
 else
   info "Start later with: $START_CMD"
 fi
 
-info "Verify with: curl --cacert $ES_HOME/config/certs/http_ca.crt -u elastic https://localhost:${HTTP_PORT:-9200}"
+if ! $JOIN; then
+  info "Verify with: curl --cacert $ES_HOME/config/certs/http_ca.crt -u elastic https://localhost:${HTTP_PORT:-9200}"
+fi

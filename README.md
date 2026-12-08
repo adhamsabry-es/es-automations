@@ -57,6 +57,7 @@ The script walks through:
 | --- | --- |
 | Installation | version (default `9.6.0`), download/extract directory (default: current directory) |
 | Environment | `ES_PATH_CONF`, `ES_JAVA_HOME`, `ES_TMPDIR` (all optional) |
+| Cluster membership | join an existing cluster as a new node (default no); see [Joining an existing cluster](#joining-an-existing-cluster) |
 | `elasticsearch.yml` | `cluster.name`, `node.name`, `node.roles`, `path.data`, `path.logs`, `network.host`, `http.port`, `transport.port`, `discovery.seed_hosts`, `cluster.initial_master_nodes`, `discovery.type` |
 | Security & memory | opt-out of security (`xpack.security.enabled: false`, not recommended), `bootstrap.memory_lock` |
 | JVM heap | heap size, written as matching `-Xms`/`-Xmx` to `jvm.options.d/heap.options` |
@@ -73,6 +74,27 @@ Notes:
 - `nofile`/`nproc`/`memlock` changes are written to `/etc/security/limits.d/99-elasticsearch.conf` and need a re-login to take effect. `vm.max_map_count` is persisted in `/etc/sysctl.d/99-elasticsearch.conf`.
 - In foreground mode the `elastic` password and enrollment token print on first start. In daemon mode, run `bin/elasticsearch-reset-password -u elastic` and `bin/elasticsearch-create-enrollment-token -s kibana`.
 - When piped from curl, the script downloads its shared helpers from `libs/linux/common.sh` in the same repo. Set `ES_AUTOMATIONS_RAW_URL` to use a different branch or fork.
+
+### Joining an existing cluster
+
+Answer **yes** to "Join an existing cluster?" to add this machine as another node of a running, security-enabled cluster. It uses an [enrollment token](https://www.elastic.co/docs/deploy-manage/maintenance/add-and-remove-elasticsearch-nodes), so certificates and discovery settings are configured for you.
+
+1. On any existing node, create a token (valid **30 minutes**, one per new node):
+   ```bash
+   bin/elasticsearch-create-enrollment-token -s node
+   ```
+2. Run the installer and answer yes. You are asked for the token only right before the first start, so it cannot expire while you answer the other prompts.
+
+What changes in join mode:
+
+- `cluster.name` is **required** and must match the cluster you are joining. Otherwise the handshake fails with `remote cluster name [...] does not match local cluster name [...]`.
+- `network.host` defaults to `0.0.0.0` instead of loopback, so the other nodes can reach this one (transport port 9300). `node.roles`, paths and ports are still asked.
+- `discovery.seed_hosts`, `cluster.initial_master_nodes`, `discovery.type` and the security question are skipped; the token provides them, and security stays enabled.
+- Before starting, the script decodes the token, warns if its version differs from the one you are installing, and checks that the existing node is reachable on its HTTP port (9200).
+- With the systemd service, the token is put in the unit only for the first start and removed again afterwards. If you changed system limits and are not using the service, it does not start now (see above); create a **fresh** token after the re-login/reboot and run the printed command.
+- The joined node uses the cluster's existing `elastic` password; no new one is generated. Check it joined with `GET _cat/nodes?v`.
+
+Network requirements: the new node must reach the existing node on 9200 (enrollment) and 9300 (transport), and the existing node must listen on a non-loopback address.
 
 ### Reconfigure
 
@@ -118,7 +140,9 @@ curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/hea
 
 The installer saves a record of what it created to `~/.local/state/es-automations/elasticsearch.env`; the reconfigure and uninstall scripts use it to find the install, config, data and logs. Without it, it falls back to the newest `elasticsearch-*` directory in the current directory, or asks you for the path.
 
-It stops any running node (and its systemd service, if any), then asks what to remove. **Data, logs and config are kept by default**; program files are always removed. It can also remove the systemd service (default yes), delete the downloaded archive, and, with `sudo`, remove the `/etc/sysctl.d` and `/etc/security/limits.d` files the installer wrote. Nothing is deleted until you confirm the summary. `--yes` accepts defaults only, so it keeps your data.
+Before stopping a running node, it offers to **drain** it: with the cluster URL and `elastic` credentials it excludes the node from shard allocation (`cluster.routing.allocation.exclude._name`) and waits until no shards remain on it (up to `ES_DRAIN_TIMEOUT` seconds, default 1800), so removing a node from a multi-node cluster does not lose shard copies. It is on by default for nodes that joined via the installer's join option, skipped automatically for single-node clusters, and warns when the node is master-eligible (remove those one at a time). The password is entered hidden and never put on a command line. The allocation exclusion is left in place; clear it from a remaining node if you will reuse the node name.
+
+It then stops any running node (and its systemd service, if any), then asks what to remove. **Data, logs and config are kept by default**; program files are always removed. It can also remove the systemd service (default yes), delete the downloaded archive, and, with `sudo`, remove the `/etc/sysctl.d` and `/etc/security/limits.d` files the installer wrote. Nothing is deleted until you confirm the summary. `--yes` accepts defaults only, so it keeps your data.
 
 ## Rest of the Elastic stack
 
