@@ -119,3 +119,67 @@ curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/hea
 The installer saves a record of what it created to `~/.local/state/es-automations/elasticsearch.env`; the reconfigure and uninstall scripts use it to find the install, config, data and logs. Without it, it falls back to the newest `elasticsearch-*` directory in the current directory, or asks you for the path.
 
 It stops any running node (and its systemd service, if any), then asks what to remove. **Data, logs and config are kept by default**; program files are always removed. It can also remove the systemd service (default yes), delete the downloaded archive, and, with `sudo`, remove the `/etc/sysctl.d` and `/etc/security/limits.d` files the installer wrote. Nothing is deleted until you confirm the summary. `--yes` accepts defaults only, so it keeps your data.
+
+## Rest of the Elastic stack
+
+Kibana, Logstash, Beats and Elastic Agent follow the same conventions as Elasticsearch: an interactive **install**, **reconfigure** and **uninstall** script per component, defaults shown in `[brackets]`, blank = skip, `--yes` to accept defaults, and shared helpers in `libs/linux/common.sh` (downloaded automatically when piped from curl). The common requirements are Linux (`x86_64`/`aarch64`), a regular user with `sudo`, and `wget`, `tar` and `curl`.
+
+Shared behaviour for Kibana, Logstash and Beats:
+
+- The installer downloads the archive, verifies its SHA-512, extracts it, writes the config you answered, then offers a **systemd service** (default no) and starts the product in the foreground, in the background, or as a service.
+- A record of the install is saved to `~/.local/state/es-automations/<product>.env`, which reconfigure and uninstall use to find the install. Without it, they use the newest matching directory in the current directory or ask you.
+- **Reconfigure** is opt-in per section and shows current values (Enter keeps, a value replaces, `-` removes). It backs up the config file before editing, and offers to restart a running instance.
+- **Uninstall** stops the service/process, then asks what to remove. **Data, logs and config are kept by default**; program files are always removed. Nothing is deleted until you confirm the summary.
+- Install paths must not contain spaces.
+
+### Kibana
+
+| Action | From a checkout | Straight from GitHub |
+| --- | --- | --- |
+| Install | `./kibana/install/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/kibana/install/linux.sh \| bash` |
+| Reconfigure | `./kibana/reconfigure/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/kibana/reconfigure/linux.sh \| bash` |
+| Uninstall | `./kibana/uninstall/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/kibana/uninstall/linux.sh \| bash` |
+
+- **Install** prompts: version (`9.6.0`), directory, `server.port` (`5601`), `server.host` (`localhost`; use `0.0.0.0` for remote access), `server.name`, `server.publicBaseUrl`, and the connection to Elasticsearch: either an **enrollment token** (`bin/elasticsearch-create-enrollment-token -s kibana`, applied with `kibana-setup`) or manual `elasticsearch.hosts` / username (`kibana_system`) / CA. Passwords go into the **Kibana keystore**, not `kibana.yml`. It can generate the three encryption keys (default yes; back them up) and set the Node.js heap (`config/node.options`).
+- **Reconfigure** can change the server and Elasticsearch connection settings, store a new password or service account token in the keystore, change the Node.js heap, and manage the service.
+
+### Logstash
+
+| Action | From a checkout | Straight from GitHub |
+| --- | --- | --- |
+| Install | `./logstash/install/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/logstash/install/linux.sh \| bash` |
+| Reconfigure | `./logstash/reconfigure/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/logstash/reconfigure/linux.sh \| bash` |
+| Uninstall | `./logstash/uninstall/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/logstash/uninstall/linux.sh \| bash` |
+
+- **Install** prompts for `node.name`, `pipeline.workers`, `pipeline.batch.size` (`125`), `pipeline.batch.delay` (`50`), `queue.type` (`memory`), `queue.max_bytes`, `config.reload.automatic` (`false`), `api.http.host`/`port` (`127.0.0.1:9600`), `log.level`, and the JVM heap. It also writes a **starter pipeline** (`config/conf.d/main.conf`, input `beats` on `5044` by default, output to Elasticsearch or the console). The pipeline file is mode 600 because it can contain the Elasticsearch password.
+- **Reconfigure** edits `logstash.yml` settings and the heap. Edit pipelines directly in `config/conf.d/`.
+
+### Beats
+
+One set of scripts covers **Filebeat, Metricbeat, Heartbeat, Auditbeat and Packetbeat**; each script asks which Beat (default `filebeat`). You can install several Beats side by side.
+
+| Action | From a checkout | Straight from GitHub |
+| --- | --- | --- |
+| Install | `./beats/install/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/beats/install/linux.sh \| bash` |
+| Reconfigure | `./beats/reconfigure/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/beats/reconfigure/linux.sh \| bash` |
+| Uninstall | `./beats/uninstall/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/beats/uninstall/linux.sh \| bash` |
+
+- **Install** prompts: version, directory, `name`, `tags`, `logging.level`, the output (`elasticsearch` or `logstash`), hosts, username, CA file or fingerprint, `setup.kibana.host`, and modules to enable (Filebeat/Metricbeat, default `system`). The password is stored in the **Beats keystore** as `ES_PWD` and referenced from the config. It can test the output and run `<beat> setup` (default no).
+- Only one output can be active; the installer replaces the default Elasticsearch block with your choice.
+- **Auditbeat and Packetbeat need root**, so they are always set up as a systemd service running as root. Heartbeat's ICMP monitors need root or `setcap cap_net_raw+ep`.
+- **Reconfigure** edits the settings above, updates the keystore password, enables/disables modules, and manages the service.
+
+### Elastic Agent
+
+Elastic Agent is different: its own `install` command copies the agent to `/opt/Elastic/Agent` (or `--base-path`) and registers a systemd service that **starts at boot**, so there is no separate auto-start or start step. The script uses `sudo` for that command.
+
+| Action | From a checkout | Straight from GitHub |
+| --- | --- | --- |
+| Install | `./elastic-agent/install/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/elastic-agent/install/linux.sh \| bash` |
+| Reconfigure | `./elastic-agent/reconfigure/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/elastic-agent/reconfigure/linux.sh \| bash` |
+| Uninstall | `./elastic-agent/uninstall/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/elastic-agent/uninstall/linux.sh \| bash` |
+
+- **Install** modes: `fleet` (Fleet Server URL + enrollment token, optional CA / CA pin / tags / proxy / `--insecure`), `fleet-server` (Elasticsearch URL + service token, policy ID, port, certificates), or `standalone` (no enrollment). Tokens are entered hidden and masked in the command shown before it runs. Fleet modes need input, so they cannot be run with `--yes`. The agent version must not be newer than your Fleet Server / Kibana.
+- **Reconfigure** actions: `status`, `reenroll` (new Fleet Server / token / CA via `elastic-agent enroll --force`) and `restart`. Policies and integrations for Fleet-managed agents are changed in Kibana > Fleet, not here.
+- **Uninstall** runs `elastic-agent uninstall --force` (removes the service and the agent directory including local data and logs) and can delete the downloaded archive. Remove the agent from Fleet in Kibana afterwards or it shows as offline.
+
