@@ -13,7 +13,7 @@ To install docker on a freshly installed Ubuntu:
 or
 
 ```bash
-curl -o- https://raw.githubusercontent.com/adhamsabry-se/es-automations/docker/ubuntu/install.sh | bash
+curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/docker/ubuntu/install.sh | bash
 ```
 
 ## Elasticsearch
@@ -27,5 +27,5 @@ To install Elasticsearch on a bare metal:
 or
 
 ```bash
-curl -o- https://raw.githubusercontent.com/adhamsabry-se/es-automations/elasticsearch/install/linux.sh | bash
+curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/elasticsearch/install/linux.sh | bash
 ```
