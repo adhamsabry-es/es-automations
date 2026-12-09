@@ -43,6 +43,7 @@ APM_API_KEY=""
 APM_ENV=""
 ATTACH_VERSION="latest"
 ONLY_PIDS=""
+DEEP=""             # true | false | empty = ask (containers only)
 SHOW_INSTR=""       # true | false | empty = ask when some are found (default: show)
 TARGETS=""          # host,docker,kubernetes,openshift,all (empty = ask / host)
 KCONTEXT=""
@@ -58,6 +59,8 @@ Discovery (default, read-only):
                            available and a terminal is attached, otherwise host.
   --context <name>         kubectl/oc context to use
   --namespace <ns[,ns]>    Only these namespaces (default: ask, or all non-system namespaces)
+  --deep                   Containers: also exec into them (read-only) to see the real processes
+  --no-deep                Containers: never exec; use image/spec-based detection only
   --show-instrumented      Include processes that are already instrumented (default when not asked)
   --hide-instrumented      Leave out already-instrumented processes
   --json                   Print the report as JSON instead of text
@@ -80,6 +83,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --json) JSON=true ;;
+    --deep) DEEP=true ;;
+    --no-deep) DEEP=false ;;
     --show-instrumented) SHOW_INSTR=true ;;
     --hide-instrumented) SHOW_INSTR=false ;;
     --target) TARGETS="${2:-}"; shift ;;
@@ -212,6 +217,7 @@ instrumented_cmd() {
 
 # Classify a container / workload from its image and command (no /proc access).
 #   classify_text <image> <command+args> <env var names> <annotation keys>
+EV_INSTR=false; EV_TECH=""   # set per container from pod evidence
 classify_text() {
   local img cmd="$2" envs="$3" ann="$4" name text
   img="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
@@ -220,6 +226,8 @@ classify_text() {
   TECH=""; DETAIL=""; KIND="app"; STATE="none"
 
   case "$name" in
+    *traefik*)      TECH="traefik"; DETAIL="Traefik"; KIND="service" ;;
+    *coredns*)      TECH="coredns"; DETAIL="CoreDNS"; KIND="service" ;;
     elastic-agent*|elastic-otel-collector*) TECH="elastic-agent"; DETAIL="Elastic Agent / EDOT Collector"; KIND="elastic" ;;
     filebeat|metricbeat|packetbeat|auditbeat|heartbeat) TECH="beats"; DETAIL="$name"; KIND="elastic" ;;
     elasticsearch*) TECH="elasticsearch"; DETAIL="Elasticsearch"; KIND="elastic" ;;
@@ -239,7 +247,6 @@ classify_text() {
     *kafka*)        TECH="kafka"; DETAIL="Apache Kafka"; KIND="service" ;;
     zookeeper*)     TECH="zookeeper"; DETAIL="Apache ZooKeeper"; KIND="service" ;;
     cassandra*)     TECH="cassandra"; DETAIL="Apache Cassandra"; KIND="service" ;;
-    traefik*)       TECH="traefik"; DETAIL="Traefik"; KIND="service" ;;
     envoy*)         TECH="envoy"; DETAIL="Envoy proxy"; KIND="service" ;;
     prometheus*)    TECH="prometheus"; DETAIL="Prometheus"; KIND="service" ;;
   esac
@@ -257,11 +264,20 @@ classify_text() {
     *python*|*gunicorn*|*uvicorn*|*django*|*celery*)                  TECH="python" ;;
     *\ ruby*|*/ruby*|*\ rails\ *|*\ puma*|*sidekiq*)                  TECH="ruby" ;;
     *php*|*wordpress*|*drupal*)                                       TECH="php" ;;
+    *drawio*|*diagrams.net*)                                          TECH="java" ;;   # draw.io ships on Tomcat
+    *code-server*)                                                    TECH="nodejs" ;;
   esac
-  [[ -n "$TECH" ]] || return 1
+  # Evidence from running pods (injected init containers / env) beats guessing.
+  [[ -n "$TECH" ]] || TECH="$EV_TECH"
+  if [[ -z "$TECH" ]]; then
+    # Runtime not identified: still list it so nothing silently disappears.
+    TECH="unknown"; DETAIL="$name"
+    $EV_INSTR && STATE="instrumented"
+    return 0
+  fi
   refine "$cmd" "$name"
 
-  if instrumented_cmd "$cmd" || [[ " $envs " == *" ELASTIC_APM_"* || " $envs " == *" OTEL_"* || "$envs" == *"CORECLR_PROFILER"* ]] \
+  if $EV_INSTR || instrumented_cmd "$cmd" || [[ " $envs " == *" ELASTIC_APM_"* || " $envs " == *" OTEL_"* || "$envs" == *"CORECLR_PROFILER"* ]] \
      || [[ "$ann" == *"instrumentation.opentelemetry.io/inject-"* || "$ann" == *"co.elastic.apm/attach"* ]]; then
     [[ "$KIND" == "app" ]] && STATE="instrumented"
   fi
@@ -271,20 +287,25 @@ classify_text() {
 # Sets: TECH (runtime or product id), DETAIL (framework / product),
 #       KIND (app | service | elastic), STATE (none | instrumented | elastic-component)
 classify() {
-  local pid="$1" exe base comm cmd libs env_hit fds
-  TECH=""; DETAIL=""; KIND="app"; STATE="none"
-
+  local pid="$1" exe comm cmd libs=""
   exe="$(pid_exe "$pid")"
   if $IS_DARWIN; then comm="$(basename "$exe")"; else comm="$(cat "$PROC_ROOT/$pid/comm" 2>/dev/null || true)"; fi
   cmd="$(read_cmdline "$pid")"
-  base="$(basename "${exe:-$comm}")"
   [[ -n "$cmd" || -n "$exe" ]] || return 1   # kernel thread / not inspectable
-
   # Shared libraries are the most reliable runtime signal (works for embedded
   # runtimes and renamed binaries). Only readable for our own processes / root.
-  libs=""
   $IS_DARWIN || libs="$(grep -aoE 'libjvm\.so|libcoreclr\.so|libpython3[0-9.]*\.so|libruby[0-9.]*\.so|libphp[0-9]*\.so|libnode\.so' \
             "$PROC_ROOT/$pid/maps" 2>/dev/null | sort -u | tr '\n' ' ')"
+  classify_data "$exe" "$comm" "$cmd" "$libs" "" "" "$pid"
+}
+
+# Core classifier. Inputs come from /proc (local, <pid> given) or from the
+# in-container probe (remote, <pid> empty: env_hit/fd_hit already supplied).
+classify_data() { # exe comm cmd libs env_hit fd_hit [pid]
+  local exe="$1" comm="$2" cmd="$3" libs="$4" env_hit="$5" fds="$6" pid="${7:-}" base
+  TECH=""; DETAIL=""; KIND="app"; STATE="none"
+  base="$(basename "${exe:-$comm}")"
+  [[ -n "$cmd" || -n "$exe" ]] || return 1
 
   # --- Elastic's own components --------------------------------------------
   case "$base" in
@@ -334,7 +355,7 @@ classify() {
 
   # Go binaries carry a "Go buildinf:" marker. Only probe unclassified,
   # non-system binaries (cheap enough, and avoids grepping all of /usr/bin).
-  if [[ -z "$TECH" && -n "$exe" && -r "$exe" ]]; then
+  if [[ -z "$TECH" && -n "$pid" && -n "$exe" && -r "$exe" ]]; then
     case "$exe" in /usr/bin/*|/bin/*|/usr/sbin/*|/sbin/*|/lib/*|/usr/lib/*|/usr/libexec/*|/snap/*|/System/*|/Library/Apple/*|/Applications/*.app/*) ;; *)
       # The marker sits near the start of the binary; don't read multi-GB files.
       if head -c 16777216 "$exe" 2>/dev/null | grep -aqm1 'Go buildinf:'; then TECH="go"; DETAIL="Go binary"; fi ;;
@@ -348,22 +369,22 @@ classify() {
   # --- Already instrumented? --------------------------------------------------
   if [[ "$KIND" == "app" ]]; then
     instrumented_cmd "$cmd" && STATE="instrumented"
-    if [[ "$STATE" == "none" ]]; then
+    if [[ "$STATE" == "none" && -z "$env_hit" && -n "$pid" ]]; then
       # Environment-based config (own processes / root only).
-      if $IS_DARWIN; then   # `ps -E` appends the environment (own processes / root only)
+      if $IS_DARWIN; then   # `ps -E` appends the environment
         env_hit="$(ps -ww -E -o command= -p "$pid" 2>/dev/null \
                    | grep -aoE ' (ELASTIC_APM_[A-Z_]*|OTEL_EXPORTER_[A-Z_]*|OTEL_SERVICE_NAME|CORECLR_PROFILER|DOTNET_STARTUP_HOOKS)=' | head -1 || true)"
       else
         env_hit="$({ tr '\0' '\n' <"$PROC_ROOT/$pid/environ"; } 2>/dev/null \
                    | grep -aE '^(ELASTIC_APM_|OTEL_EXPORTER_|OTEL_SERVICE_NAME|CORECLR_PROFILER=|DOTNET_STARTUP_HOOKS=)' | head -1 || true)"
       fi
-      [[ -n "$env_hit" ]] && STATE="instrumented"
     fi
-    if [[ "$STATE" == "none" && "$TECH" == "java" ]] && ! $IS_DARWIN; then
+    [[ -n "$env_hit" ]] && STATE="instrumented"
+    if [[ "$STATE" == "none" && -z "$fds" && -n "$pid" && "$TECH" == "java" ]] && ! $IS_DARWIN; then
       # A runtime-attached Elastic agent leaves its jar open in the JVM.
       fds="$(ls -l "$PROC_ROOT/$pid/fd" 2>/dev/null | grep -aiE 'elastic-apm-agent|apm-agent' | head -1 || true)"
-      [[ -n "$fds" ]] && STATE="instrumented"
     fi
+    [[ -n "$fds" ]] && STATE="instrumented"
   fi
   return 0
 }
@@ -372,6 +393,10 @@ classify() {
 # Prints "CATEGORY|Method|Restart?|How" lines for a technology.
 methods_all() {
   case "$1" in
+    unknown)
+      echo "Logs|Elastic Agent / Filebeat|no|collect logs and metrics without knowing the runtime"
+      echo "Detection|Runtime not identified|-|re-run with --deep to inspect the running processes, or check the image/Dockerfile" ;;
+    coredns)   echo "Integration|Elastic Agent: CoreDNS|no|logs + metrics" ;;
     java)
       echo "APM|Elastic APM Java agent - runtime attach|no|java -jar apm-agent-attach-cli.jar --include-pid <PID> --config server_url=... (automated by --inject)"
       echo "APM|EDOT Java (OpenTelemetry)|yes|add -javaagent:/path/elastic-otel-javaagent.jar to the JVM args and set OTEL_* env vars"
@@ -524,7 +549,7 @@ add_record() {
     host|docker) [[ "$TECH" == "java" && "$KIND" == "app" && "$STATE" == "none" ]] && inj="yes" ;;
     kubernetes|openshift)
       if [[ "$KIND" == "app" && "$STATE" == "none" ]]; then
-        case "$TECH" in java|nodejs|python|dotnet) [[ -n "$(instrumentation_for "${meta#*|}")" ]] && inj="yes" ;; esac
+        case "$TECH" in java|nodejs|python|dotnet) [[ -n "$(instrumentation_for "$(printf '%s' "$meta" | cut -d'|' -f2)")" ]] && inj="yes" ;; esac
       fi ;;
   esac
   R_SCOPE+=("$scope"); R_REF+=("$ref"); R_META+=("$meta"); R_PID+=("$pid"); R_USER+=("$user")
@@ -543,19 +568,27 @@ discover_host() {
 }
 
 discover_docker() {
-  local ids id name image cmd envs user
+  local ids id name image cmd envs user k8s_skipped=0
   ids="$(docker ps -q --no-trunc 2>/dev/null)"
   [[ -n "$ids" ]] || return 0
   # \x1f is a safe field separator (never appears in names/images/args).
   # shellcheck disable=SC2086
-  docker inspect --format '{{.Id}}{{"\x1f"}}{{.Name}}{{"\x1f"}}{{.Config.Image}}{{"\x1f"}}{{join .Config.Entrypoint " "}} {{join .Config.Cmd " "}}{{"\x1f"}}{{range .Config.Env}}{{index (split . "=") 0}} {{end}}{{"\x1f"}}{{.Config.User}}' $ids \
+  docker inspect --format '{{.Id}}{{"\x1f"}}{{.Name}}{{"\x1f"}}{{.Config.Image}}{{"\x1f"}}{{join .Config.Entrypoint " "}} {{join .Config.Cmd " "}}{{"\x1f"}}{{range .Config.Env}}{{index (split . "=") 0}} {{end}}{{"\x1f"}}{{.Config.User}}{{"\x1e"}}' $ids \
     >"$TMPDIR_AD/docker.tsv" 2>/dev/null
-  while IFS=$'\037' read -r id name image cmd envs user; do
+  # Records end with \x1e (commands may contain newlines); fields are \x1f-separated.
+  while IFS=$'\037' read -r -d $'\036' id name image cmd envs user; do
+    id="${id#$'\n'}"; cmd="${cmd//$'\n'/ }"
     name="${name#/}"
-    case "$name" in k8s_*) continue ;; esac   # Kubernetes-managed: covered by the cluster scope
+    case "$name" in k8s_*) k8s_skipped=$((k8s_skipped+1)); continue ;; esac   # Kubernetes-managed: covered by the cluster scope
+    EV_INSTR=false; EV_TECH=""
     classify_text "$image" "$cmd" "$envs" "" || continue
+    if $DEEP && [[ "$KIND" == "app" || "$TECH" == "unknown" ]]; then
+      emit_probe_script | docker exec -i "$id" sh -s >"$TMPDIR_AD/probe.out" 2>/dev/null
+      if deep_apply <"$TMPDIR_AD/probe.out"; then DEEP_OK=$((DEEP_OK+1)); else DEEP_FAIL=$((DEEP_FAIL+1)); fi
+    fi
     add_record docker "$name" "$id" "-" "${user:-root}" "$image $cmd"
   done < "$TMPDIR_AD/docker.tsv"
+  (( k8s_skipped > 0 )) && info "($k8s_skipped Kubernetes-managed container(s) skipped here; choose the kubernetes scope to see them.)"
 }
 
 # Instrumentation CRs (OpenTelemetry Operator), "namespace=name" lines.
@@ -563,16 +596,111 @@ INSTR_CRS=""
 load_instrumentation_crs() {
   local tpl='{{range .items}}{{.metadata.namespace}}={{.metadata.name}}{{"\n"}}{{end}}' ns
   INSTR_CRS=""
-  if (( ${#K_NS[@]} == 0 )); then
-    INSTR_CRS="$("$K" ${KCTX[@]+"${KCTX[@]}"} get instrumentations.opentelemetry.io -A --request-timeout=8s -o go-template="$tpl" 2>/dev/null || true)"
-  else
+  # Cluster-wide first (so a resource in another namespace can be referenced).
+  INSTR_CRS="$("$K" ${KCTX[@]+"${KCTX[@]}"} get instrumentations.opentelemetry.io -A --request-timeout=8s -o go-template="$tpl" 2>/dev/null || true)"
+  if [[ -z "$INSTR_CRS" ]] && (( ${#K_NS[@]} > 0 )); then
     for ns in "${K_NS[@]}"; do
       INSTR_CRS+="$("$K" ${KCTX[@]+"${KCTX[@]}"} -n "$ns" get instrumentations.opentelemetry.io --request-timeout=8s -o go-template="$tpl" 2>/dev/null || true)"$'\n'
     done
   fi
 }
 # instrumentation_for <namespace> -> name of the first Instrumentation there (empty if none)
-instrumentation_for() { printf '%s\n' "$INSTR_CRS" | sed -n "s/^$1=//p" | head -1; }
+# Falls back to a resource from another namespace (the operator accepts "ns/name").
+instrumentation_for() {
+  local own
+  own="$(printf '%s\n' "$INSTR_CRS" | sed -n "s/^$1=//p" | head -1)"
+  if [[ -n "$own" ]]; then printf '%s' "$own"
+  else printf '%s\n' "$INSTR_CRS" | grep . | head -1 | sed 's:=:/:'; fi
+}
+
+# --- deep inspection: read-only probe run *inside* a container ------------
+# Prints one line per process: pid, exe, cmdline, runtime libs, env hit, fd hit
+# (\037-separated). Needs only sh/tr/readlink/grep in the container.
+emit_probe_script() {
+  cat <<'PROBE'
+for p in /proc/[0-9]*; do
+  pid=${p#/proc/}
+  cmd=$(tr '\0' ' ' < $p/cmdline 2>/dev/null)
+  [ -n "$cmd" ] || continue
+  exe=$(readlink $p/exe 2>/dev/null)
+  libs=$(grep -aoE 'libjvm\.so|libcoreclr\.so|libpython3[0-9.]*\.so|libruby[0-9.]*\.so|libphp[0-9]*\.so|libnode\.so' $p/maps 2>/dev/null | sort -u | tr '\n' ' ')
+  envhit=$(tr '\0' '\n' < $p/environ 2>/dev/null | grep -aE '^(ELASTIC_APM_|OTEL_EXPORTER_|OTEL_SERVICE_NAME|CORECLR_PROFILER=|DOTNET_STARTUP_HOOKS=|JAVA_TOOL_OPTIONS=.*javaagent|NODE_OPTIONS=.*(opentelemetry|elastic-apm))' | head -1 | cut -c1-40)
+  fdhit=$(ls -l $p/fd 2>/dev/null | grep -aiE 'elastic-apm-agent|apm-agent|opentelemetry-javaagent' | head -1)
+  printf '%s\037%s\037%s\037%s\037%s\037%s\n' "$pid" "$exe" "$cmd" "$libs" "$envhit" "$fdhit"
+done
+PROBE
+}
+
+DEEP_OK=0; DEEP_FAIL=0
+# Reads probe output on stdin. On success sets TECH/DETAIL/KIND/STATE (keeping an
+# already-known "instrumented") and returns 0; returns 1 when nothing useful.
+deep_apply() {
+  local prev_state="$STATE" prev_tech="$TECH" prev_detail="$DETAIL" prev_kind="$KIND"
+  local pid exe cmd libs envhit fdhit found=false t d k st first=""
+  while IFS=$'\037' read -r pid exe cmd libs envhit fdhit; do
+    [[ -n "$pid" && "$pid" != "$$" ]] || continue
+    [[ -n "$first" ]] || first="$(basename "${exe:-${cmd%% *}}")"
+    classify_data "$exe" "" "$cmd" "$libs" "$envhit" "$fdhit" "" || continue
+    if ! $found; then t="$TECH"; d="$DETAIL"; k="$KIND"; st="$STATE"; found=true
+    elif [[ "$STATE" == "instrumented" ]]; then st="instrumented"; fi
+  done
+  if ! $found; then
+    TECH="$prev_tech"; DETAIL="$prev_detail"; KIND="$prev_kind"; STATE="$prev_state"
+    # Inspected, but the main process is not a runtime we know: say what it is.
+    [[ "$TECH" == "unknown" && -n "$first" ]] && DETAIL="$DETAIL (process: $first)"
+    return 1
+  fi
+  TECH="$t"; DETAIL="$d"; KIND="$k"; STATE="$st"
+  [[ "$prev_state" == "instrumented" && "$KIND" == "app" ]] && STATE="instrumented"
+  return 0
+}
+
+ask_deep() {
+  [[ -z "$DEEP" ]] || return 0
+  DEEP=false
+  if have_tty; then
+    local reply=""
+    read -r -p "Inspect running containers for accurate runtime detection? (read-only 'exec'; needs exec permission) [y/N]: " reply </dev/tty >&2 || true
+    [[ "$reply" =~ ^[Yy] ]] && DEEP=true
+  fi
+  return 0
+}
+
+# --- kubernetes pod evidence (no exec): injected init containers, env, annotations
+pod_evidence() { # ns workload container -> sets EV_* and EV_POD; returns 1 if no running pod
+  local line envs inits anns jopts re='opentelemetry-auto-instrumentation-([a-z-]+)'
+  EV_INSTR=false; EV_TECH=""; EV_POD=""
+  [[ -s "$TMPDIR_AD/pods.tsv" ]] || return 1
+  line="$(awk -F'\037' -v k="$1|$2|$3" '$1==k {print; exit}' "$TMPDIR_AD/pods.tsv")"
+  [[ -n "$line" ]] || return 1
+  IFS=$'\037' read -r _ EV_POD envs inits anns jopts <<<"$line"
+  if [[ " $inits" =~ $re ]]; then
+    EV_INSTR=true
+    case "${BASH_REMATCH[1]}" in java) EV_TECH=java ;; nodejs) EV_TECH=nodejs ;; python) EV_TECH=python ;; dotnet) EV_TECH=dotnet ;; go) EV_TECH=go ;; apache-httpd) EV_TECH=apache ;; nginx) EV_TECH=nginx ;; esac
+  fi
+  [[ " $inits" == *" elastic-apm"* ]] && EV_INSTR=true
+  case " $envs" in *" ELASTIC_APM_"*|*" OTEL_EXPORTER_"*|*" OTEL_SERVICE_NAME"*|*" CORECLR_PROFILER"*) EV_INSTR=true ;; esac
+  case "$jopts" in *-javaagent*) EV_INSTR=true; [[ -n "$EV_TECH" ]] || EV_TECH=java ;; esac
+  case "$anns" in *instrumentation.opentelemetry.io/inject-*|*co.elastic.apm/attach*) EV_INSTR=true ;; esac
+  return 0
+}
+
+load_pod_evidence() { # runs one `get pods` per scope into pods.tsv (normalised to ns|workload|container keys)
+  local sep='{{"\x1f"}}' tpl raw="$TMPDIR_AD/pods.raw" ns
+  tpl='{{range .items}}{{if eq .status.phase "Running"}}{{$ns:=.metadata.namespace}}{{$pn:=.metadata.name}}{{$ok:=""}}{{$on:=""}}{{range .metadata.ownerReferences}}{{$ok = .kind}}{{$on = .name}}{{end}}{{$ann:=.metadata.annotations}}{{$ini:=.spec.initContainers}}{{range .spec.containers}}{{$ns}}SEP{{$pn}}SEP{{$ok}}SEP{{$on}}SEP{{.name}}SEP{{range .env}}{{.name}} {{end}}SEP{{range $ini}}{{.name}} {{end}}SEP{{range $k,$v := $ann}}{{$k}} {{end}}SEP{{range .env}}{{if eq .name "JAVA_TOOL_OPTIONS"}}{{.value}}{{end}}{{end}}{{"\x1e"}}{{end}}{{end}}{{end}}'
+  tpl="${tpl//SEP/$sep}"
+  : > "$raw"
+  if (( ${#K_NS[@]} == 0 )); then
+    "$K" ${KCTX[@]+"${KCTX[@]}"} get pods -A --request-timeout=30s -o go-template="$tpl" 2>/dev/null >> "$raw" || true
+  else
+    for ns in "${K_NS[@]}"; do
+      "$K" ${KCTX[@]+"${KCTX[@]}"} -n "$ns" get pods --request-timeout=30s -o go-template="$tpl" 2>/dev/null >> "$raw" || true
+    done
+  fi
+  # key = namespace|workload|container ; ReplicaSet/ReplicationController names carry a hash suffix.
+  tr '\n\036' ' \n' < "$raw" > "$raw.nl" && mv "$raw.nl" "$raw"   # drop embedded newlines, one record per line
+  awk 'BEGIN{FS=OFS="\037"} NF>=5 {wl=$4; if($3=="ReplicaSet") sub(/-[^-]+$/,"",wl); else if($3=="ReplicationController") sub(/-[0-9]+$/,"",wl); print $1"|"wl"|"$5, $2, $6, $7, $8, $9}' "$raw" > "$TMPDIR_AD/pods.tsv"
+}
 
 # Namespaces to scan. Empty K_NS means "all namespaces" (one cluster-wide call).
 K_NS=()
@@ -642,7 +770,8 @@ discover_k8s() {
   local scope="$K_FLAVOR" kinds="deployments,statefulsets,daemonsets" sep='{{"\x1f"}}' tpl ns
   [[ "$scope" == "openshift" ]] && kinds+=",deploymentconfigs"
   load_instrumentation_crs
-  tpl='{{range .items}}{{$k:=.kind}}{{$ns:=.metadata.namespace}}{{$n:=.metadata.name}}{{$a:=.spec.template.metadata.annotations}}{{range .spec.template.spec.containers}}{{$k}}SEP{{$ns}}SEP{{$n}}SEP{{.name}}SEP{{.image}}SEP{{range .command}}{{.}} {{end}}{{range .args}}{{.}} {{end}}SEP{{range .env}}{{.name}} {{end}}SEP{{range $key,$v := $a}}{{$key}} {{end}}{{"\n"}}{{end}}{{end}}'
+  load_pod_evidence
+  tpl='{{range .items}}{{$k:=.kind}}{{$ns:=.metadata.namespace}}{{$n:=.metadata.name}}{{$a:=.spec.template.metadata.annotations}}{{range .spec.template.spec.containers}}{{$k}}SEP{{$ns}}SEP{{$n}}SEP{{.name}}SEP{{.image}}SEP{{range .command}}{{.}} {{end}}{{range .args}}{{.}} {{end}}SEP{{range .env}}{{.name}} {{end}}SEP{{range $key,$v := $a}}{{$key}} {{end}}{{"\x1e"}}{{end}}{{end}}'
   tpl="${tpl//SEP/$sep}"
   : > "$TMPDIR_AD/k8s.tsv"
   if (( ${#K_NS[@]} == 0 )); then
@@ -655,10 +784,18 @@ discover_k8s() {
     done
   fi
   local kind wns name cname image cmd envs ann
-  while IFS=$'\037' read -r kind wns name cname image cmd envs ann; do
+  while IFS=$'\037' read -r -d $'\036' kind wns name cname image cmd envs ann; do
+    kind="${kind#$'\n'}"; cmd="${cmd//$'\n'/ }"
     [[ -n "$kind" ]] || continue
     if (( ${#K_NS[@]} == 0 )); then case "$wns" in kube-*|openshift|openshift-*) continue ;; esac; fi
+    pod_evidence "$wns" "$name" "$cname" || { EV_INSTR=false; EV_TECH=""; EV_POD=""; }
     classify_text "$image" "$cmd" "$envs" "$ann" || continue
+    if $DEEP && [[ -n "$EV_POD" ]] && [[ "$KIND" == "app" || "$TECH" == "unknown" ]]; then
+      emit_probe_script | "$K" ${KCTX[@]+"${KCTX[@]}"} -n "$wns" exec -i "$EV_POD" -c "$cname" --pod-running-timeout=10s -- sh -s >"$TMPDIR_AD/probe.out" 2>/dev/null
+      if deep_apply <"$TMPDIR_AD/probe.out"; then
+        DEEP_OK=$((DEEP_OK+1))
+      else DEEP_FAIL=$((DEEP_FAIL+1)); fi
+    fi
     add_record "$scope" "$wns/$name/$cname" "$kind|$wns|$name|$cname" "-" "-" "$image $cmd"
   done < "$TMPDIR_AD/k8s.tsv"
 }
@@ -715,7 +852,7 @@ scope_methods() { # scope tech
     kubernetes:*|openshift:*)
       case "$2" in
         java|nodejs|python|dotnet|go)
-          echo "APM|OpenTelemetry Operator / EDOT auto-instrumentation|yes (rollout)|annotate the pod template: instrumentation.opentelemetry.io/inject-$2=true; needs the operator + an Instrumentation resource (automated by --inject when one exists in the namespace)" ;;
+          echo "APM|OpenTelemetry Operator / EDOT auto-instrumentation|yes (rollout)|annotate the pod template: instrumentation.opentelemetry.io/inject-$2=true; needs the operator + an Instrumentation resource (automated by --inject; one from another namespace is referenced as ns/name)" ;;
       esac
       echo "Integration|Elastic Agent on Kubernetes (DaemonSet)|no|pod logs + metrics, with kubernetes metadata enrichment" ;;
   esac
@@ -937,10 +1074,12 @@ choose_targets
 K8S_SELECTED=false
 { in_list "$SELECTED" kubernetes || in_list "$SELECTED" openshift; } && K8S_SELECTED=true
 $K8S_SELECTED && choose_namespaces
+{ in_list "$SELECTED" docker || $K8S_SELECTED; } && ask_deep
 ask_instrumented
 in_list "$SELECTED" host && discover_host
 in_list "$SELECTED" docker && discover_docker
 $K8S_SELECTED && discover_k8s
+(( DEEP_OK + DEEP_FAIL > 0 )) && info "Deep inspection: $DEEP_OK container(s) inspected, $DEEP_FAIL could not be (no shell, no exec permission, or not running); those use image/spec-based detection."
 filter_instrumented
 if $JSON; then report_json; else report_text; fi
 $INJECT && run_injection

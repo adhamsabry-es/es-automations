@@ -187,9 +187,11 @@ Besides the host, the scripts detect a working `docker` client and a reachable K
 ```
 
 - **Namespaces** (kubernetes/openshift): after you pick the scope you are asked which namespaces to scan. The script lists the namespaces you can see (on OpenShift it tries projects first, which regular users can usually list) and you choose by number or name, or `a` for all. If your account cannot list namespaces, or cluster-wide listing is not permitted, it says so and asks you to type the namespace(s) you have access to (default: your current context's namespace). Skip the question with `--namespace a,b` (`-Namespace a,b`). Without a terminal it scans everything when you have cluster-wide access, otherwise only your current namespace. Namespaces you cannot read are reported and skipped.
-- **Docker** classifies each running container from its image, entrypoint/command and env var names (no `exec` into containers). `k8s_*` containers are skipped; they belong to the cluster scope.
-- **Kubernetes / OpenShift** reads Deployments, StatefulSets, DaemonSets (and DeploymentConfigs on OpenShift) per container, skipping `kube-*` / `openshift*` namespaces unless you pass a namespace. It also flags workloads already annotated for the OpenTelemetry Operator or the Elastic APM attacher.
-- All of this is read-only (`get` / `inspect` / `ps`).
+- **Docker** lists every running container, classified from its image, entrypoint/command and env var names. `k8s_*` containers are skipped (the count is shown); they belong to the cluster scope.
+- **Kubernetes / OpenShift** lists every container of every Deployment, StatefulSet and DaemonSet (and DeploymentConfig on OpenShift) in the chosen namespaces, skipping `kube-*` / `openshift*` unless you name them. Containers whose runtime can't be identified are listed as `unknown` instead of being dropped.
+- **Already instrumented** is detected from the *running pods*, not just the workload spec: operator-injected init containers (`opentelemetry-auto-instrumentation-*`), `ELASTIC_APM_*` / `OTEL_*` env vars, a `-javaagent` in `JAVA_TOOL_OPTIONS`, and pod annotations. That is also how the runtime of an unrecognised image is inferred (for example a Node.js app injected by the OTel Operator).
+- **Deep inspection** (`--deep` / `-Deep`, or answer `y` when asked; `--no-deep` / `-NoDeep` to never ask): execs a read-only probe (`sh` reading `/proc`) inside each container to see its real processes, loaded runtime libraries and agent env/files. It needs `exec` permission and a shell in the image, shows up in audit logs, and falls back to image/spec detection per container when unavailable. Default is off.
+- All discovery is read-only (`get` / `inspect` / `ps`, plus `exec` only with deep inspection).
 
 ### Automated injection
 
@@ -197,7 +199,7 @@ Besides the host, the scripts detect a working `docker` client and a reachable K
 | --- | --- | --- |
 | host | attaches the Elastic APM Java agent to JVMs with `apm-agent-attach-cli` (from Maven Central, checksum-verified) | none |
 | docker | `docker cp`s the attacher into the container and runs it there (needs `java` in the image) | none |
-| kubernetes / openshift | annotates the workload's pod template for the OpenTelemetry Operator (`instrumentation.opentelemetry.io/inject-<lang>`, Java/Node.js/Python/.NET), **only** in namespaces that already have an `Instrumentation` resource | rolling restart |
+| kubernetes / openshift | annotates the workload's pod template for the OpenTelemetry Operator (`instrumentation.opentelemetry.io/inject-<lang>`, Java/Node.js/Python/.NET), **only** when an `Instrumentation` resource exists (in the workload's namespace, or any namespace, referenced as `ns/name`) | rolling restart |
 
 Every other runtime needs a restart with new flags or packages, so the report prints the exact method instead of changing anything. It asks before each target (`--yes` / `-Yes` skips the questions).
 
@@ -214,7 +216,7 @@ Notes:
 
 - Host and docker attachment is **not persistent**: after a JVM or container restarts, re-run it or add `-javaagent` permanently. Credentials go through a private config file, not the command line.
 - Linux/macOS host: run as root (the attacher switches to the JVM's user) or as the JVM's own user. Windows host: must run as the JVM's own user (SYSTEM services need e.g. `psexec -s`).
-- Kubernetes injection only changes workloads in namespaces with an `Instrumentation` resource; the intake URL and credentials live in that resource, so `--apm-server-url` is not used there.
+- Kubernetes injection needs an `Instrumentation` resource somewhere in the cluster (the workload's own namespace is preferred); the intake URL and credentials live in that resource, so `--apm-server-url` is not used there.
 - "Attach succeeded" means the attach call completed; the agent can still refuse to start (for instance on JVM tools such as `javac`), so confirm in Kibana under Observability > APM > Services.
 - Limitations: a runtime-attached Java agent is detected on Linux hosts only (not macOS or Windows); Go detection reads the binary for the Go build marker.
 

@@ -9,6 +9,8 @@
 .EXAMPLE
   .\auto-discovery\windows.ps1 -Json           # machine-readable report
 .EXAMPLE
+  .\auto-discovery\windows.ps1 -Target kubernetes -Deep    # exec into containers (read-only) for exact runtimes
+.EXAMPLE
   .\auto-discovery\windows.ps1 -HideInstrumented           # skip already-instrumented processes
 .EXAMPLE
   .\auto-discovery\windows.ps1 -Target docker,kubernetes   # choose where to discover
@@ -31,6 +33,8 @@
 [CmdletBinding()]
 param(
   [switch]$Json,
+  [switch]$Deep,               # containers: also exec into them (read-only) to see the real processes
+  [switch]$NoDeep,             # containers: never exec; use image/spec-based detection only
   [switch]$ShowInstrumented,   # include already-instrumented processes (default when not asked)
   [switch]$HideInstrumented,   # leave them out
   [ValidateSet('host', 'docker', 'kubernetes', 'openshift', 'all')][string[]]$Target,
@@ -92,6 +96,11 @@ $Catalog = @{
   'php' = @(
     'APM|EDOT PHP / Elastic APM PHP agent|yes|install the PHP extension package and restart PHP-FPM/FastCGI; no code change',
     'Logs|Elastic Agent|no|collect application logs')
+  'unknown' = @(
+    'Logs|Elastic Agent|no|collect logs and metrics without knowing the runtime',
+    'Detection|Runtime not identified|-|re-run with -Deep to inspect the running processes, or check the image/Dockerfile')
+  'coredns'    = @('Integration|Elastic Agent: CoreDNS|no|logs + metrics')
+  'traefik'    = @('Integration|Elastic Agent: Traefik|no|access logs + metrics')
   'nginx'      = @('Integration|Elastic Agent: NGINX|no|access/error logs + stub_status metrics')
   'apache'     = @('Integration|Elastic Agent: Apache HTTP Server|no|access/error logs + mod_status metrics')
   'mysql'      = @('Integration|Elastic Agent: MySQL|no|slow/error logs + status metrics')
@@ -335,11 +344,14 @@ function Select-Targets($Avail) {
 }
 
 # ---------------------------------------------- containers / clusters ----
+$script:EvInstr = $false; $script:EvTech = $null   # set per container from pod evidence
 function Get-TextClassification([string]$Image, [string]$Cmd, [string[]]$EnvNames, [string]$Annotations) {
   $img = $Image.ToLower()
   $name = ($img -split '/')[-1]; $name = ($name -split '[:@]')[0]
   $tech = $null; $detail = $null; $kind = 'app'; $state = 'none'
   switch -Regex ($name) {
+    'traefik'   { $tech = 'traefik'; $detail = 'Traefik'; $kind = 'service'; break }
+    'coredns'   { $tech = 'coredns'; $detail = 'CoreDNS'; $kind = 'service'; break }
     '^elastic-agent|^elastic-otel-collector' { $tech = 'elastic-agent'; $detail = 'Elastic Agent / EDOT Collector'; $kind = 'elastic'; break }
     '^(filebeat|metricbeat|packetbeat|auditbeat|heartbeat)$' { $tech = 'beats'; $detail = $name; $kind = 'elastic'; break }
     '^elasticsearch' { $tech = 'elasticsearch'; $detail = 'Elasticsearch'; $kind = 'elastic'; break }
@@ -369,14 +381,21 @@ function Get-TextClassification([string]$Image, [string]$Cmd, [string[]]$EnvName
     'python|gunicorn|uvicorn|django|celery' { 'python'; break }
     ' ruby|/ruby| rails | puma|sidekiq' { 'ruby'; break }
     'php|wordpress|drupal' { 'php'; break }
+    'drawio|diagrams\.net' { 'java'; break }   # draw.io ships on Tomcat
+    'code-server' { 'nodejs'; break }
   }
-  if (-not $tech) { return $null }
+  # Evidence from running pods (injected init containers / env) beats guessing.
+  if (-not $tech) { $tech = $script:EvTech }
+  if (-not $tech) {
+    # Runtime not identified: still list it so nothing silently disappears.
+    return [pscustomobject]@{ tech = 'unknown'; detail = $name; kind = 'app'; state = $(if ($script:EvInstr) { 'instrumented' } else { 'none' }) }
+  }
   $detail = switch ($tech) {
     'java' { if ($Cmd -match 'catalina|tomcat' -or $name -match 'tomcat') { 'Apache Tomcat' } elseif ($Cmd -match 'spring') { 'Spring' } elseif ($Cmd -match '-jar') { 'Executable JAR' } else { 'JVM application' } }
     'nodejs' { 'Node.js application' } 'python' { 'Python application' } 'dotnet' { '.NET (Core / 5+) application' }
     'ruby' { 'Ruby application' } 'php' { 'PHP' }
   }
-  if (($Cmd -match $InstrumentedPattern) -or ($EnvNames | Where-Object { $_ -match '^(ELASTIC_APM_|OTEL_|CORECLR_PROFILER)' }) -or
+  if ($script:EvInstr -or ($Cmd -match $InstrumentedPattern) -or ($EnvNames | Where-Object { $_ -match '^(ELASTIC_APM_|OTEL_|CORECLR_PROFILER)' }) -or
       ($Annotations -match 'instrumentation\.opentelemetry\.io/inject-|co\.elastic\.apm/attach')) { $state = 'instrumented' }
   [pscustomobject]@{ tech = $tech; detail = $detail; kind = $kind; state = $state }
 }
@@ -384,14 +403,116 @@ function Get-TextClassification([string]$Image, [string]$Cmd, [string[]]$EnvName
 $script:InstrCRs = @{}   # namespace -> first Instrumentation name
 function Load-InstrumentationCRs {
   $script:InstrCRs = @{}
-  $scopes = if ($script:KNs.Count -eq 0) { @(, @('-A')) } else { @($script:KNs | ForEach-Object { , @('-n', $_) }) }
-  foreach ($sc in $scopes) {
-    $raw = & $script:K @($script:KArgs) get instrumentations.opentelemetry.io @sc --request-timeout=8s -o json 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $raw) { continue }
-    foreach ($i in (($raw -join "`n") | ConvertFrom-Json).items) {
-      if (-not $script:InstrCRs.ContainsKey($i.metadata.namespace)) { $script:InstrCRs[$i.metadata.namespace] = $i.metadata.name }
+  # Cluster-wide first (so a resource in another namespace can be referenced).
+  $scopes = @(, @('-A'))
+  $got = $false
+  for ($pass = 0; $pass -lt 2 -and -not $got; $pass++) {
+    if ($pass -eq 1) { if ($script:KNs.Count -eq 0) { break }; $scopes = @($script:KNs | ForEach-Object { , @('-n', $_) }) }
+    foreach ($sc in $scopes) {
+      $raw = & $script:K @($script:KArgs) get instrumentations.opentelemetry.io @sc --request-timeout=8s -o json 2>$null
+      if ($LASTEXITCODE -ne 0 -or -not $raw) { continue }
+      foreach ($i in (($raw -join "`n") | ConvertFrom-Json).items) {
+        $got = $true
+        if (-not $script:InstrCRs.ContainsKey($i.metadata.namespace)) { $script:InstrCRs[$i.metadata.namespace] = $i.metadata.name }
+      }
     }
   }
+}
+# Falls back to a resource from another namespace (the operator accepts "ns/name").
+function Get-InstrumentationFor([string]$Ns) {
+  if ($script:InstrCRs.ContainsKey($Ns)) { return $script:InstrCRs[$Ns] }
+  $first = $script:InstrCRs.GetEnumerator() | Select-Object -First 1
+  if ($first) { return "$($first.Key)/$($first.Value)" }
+  $null
+}
+
+# --- kubernetes pod evidence (no exec): injected init containers, env, annotations
+$script:PodEv = @{}   # "ns|workload|container" -> @{ pod; instr; tech }
+function Load-PodEvidence {
+  $script:PodEv = @{}
+  $scopes = if ($script:KNs.Count -eq 0) { @(, @('-A')) } else { @($script:KNs | ForEach-Object { , @('-n', $_) }) }
+  foreach ($sc in $scopes) {
+    $raw = & $script:K @($script:KArgs) get pods @sc --request-timeout=30s -o json 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $raw) { continue }
+    foreach ($pod in (($raw -join "`n") | ConvertFrom-Json).items) {
+      if ($pod.status.phase -ne 'Running') { continue }
+      $owner = @($pod.metadata.ownerReferences) | Select-Object -Last 1
+      $wl = [string]$owner.name
+      if ($owner.kind -eq 'ReplicaSet') { $wl = $wl -replace '-[^-]+$', '' } elseif ($owner.kind -eq 'ReplicationController') { $wl = $wl -replace '-\d+$', '' }
+      $inits = @($pod.spec.initContainers | ForEach-Object { $_.name })
+      $anns = if ($pod.metadata.annotations) { @($pod.metadata.annotations.PSObject.Properties.Name) } else { @() }
+      foreach ($c in $pod.spec.containers) {
+        $key = "$($pod.metadata.namespace)|$wl|$($c.name)"
+        if ($script:PodEv.ContainsKey($key)) { continue }
+        $envNames = @($c.env | ForEach-Object { $_.name })
+        $jopts = [string](@($c.env | Where-Object { $_.name -eq 'JAVA_TOOL_OPTIONS' }) | Select-Object -First 1).value
+        $instr = $false; $tech = $null
+        foreach ($i in $inits) {
+          if ($i -match '^opentelemetry-auto-instrumentation-([a-z-]+)') {
+            $instr = $true
+            $tech = switch ($Matches[1]) { 'java' { 'java' } 'nodejs' { 'nodejs' } 'python' { 'python' } 'dotnet' { 'dotnet' } 'go' { 'go' } 'apache-httpd' { 'apache' } 'nginx' { 'nginx' } default { $null } }
+          }
+          if ($i -like 'elastic-apm*') { $instr = $true }
+        }
+        if ($envNames | Where-Object { $_ -match '^(ELASTIC_APM_|OTEL_EXPORTER_|OTEL_SERVICE_NAME|CORECLR_PROFILER)' }) { $instr = $true }
+        if ($jopts -match '-javaagent') { $instr = $true; if (-not $tech) { $tech = 'java' } }
+        if ($anns | Where-Object { $_ -match 'instrumentation\.opentelemetry\.io/inject-|co\.elastic\.apm/attach' }) { $instr = $true }
+        $script:PodEv[$key] = @{ pod = $pod.metadata.name; instr = $instr; tech = $tech }
+      }
+    }
+  }
+}
+
+# --- deep inspection: read-only probe run *inside* a container ----------------
+# One line per process: pid, exe, cmdline, runtime libs, env hit, fd hit (0x1f-separated).
+$script:ProbeScript = (@'
+for p in /proc/[0-9]*; do
+  pid=${p#/proc/}
+  cmd=$(tr '\0' ' ' < $p/cmdline 2>/dev/null)
+  [ -n "$cmd" ] || continue
+  exe=$(readlink $p/exe 2>/dev/null)
+  libs=$(grep -aoE 'libjvm\.so|libcoreclr\.so|libpython3[0-9.]*\.so|libruby[0-9.]*\.so|libphp[0-9]*\.so|libnode\.so' $p/maps 2>/dev/null | sort -u | tr '\n' ' ')
+  envhit=$(tr '\0' '\n' < $p/environ 2>/dev/null | grep -aE '^(ELASTIC_APM_|OTEL_EXPORTER_|OTEL_SERVICE_NAME|CORECLR_PROFILER=|DOTNET_STARTUP_HOOKS=|JAVA_TOOL_OPTIONS=.*javaagent|NODE_OPTIONS=.*(opentelemetry|elastic-apm))' | head -1 | cut -c1-40)
+  fdhit=$(ls -l $p/fd 2>/dev/null | grep -aiE 'elastic-apm-agent|apm-agent|opentelemetry-javaagent' | head -1)
+  printf '%s\037%s\037%s\037%s\037%s\037%s\n' "$pid" "$exe" "$cmd" "$libs" "$envhit" "$fdhit"
+done
+'@) -replace "`r", ''
+
+$script:DeepOk = 0; $script:DeepFail = 0
+# Applies probe output to a classification; returns the (possibly updated) classification.
+function Merge-ProbeResult($Cls, [string[]]$Lines) {
+  $found = $null; $first = ''
+  foreach ($l in $Lines) {
+    $f = $l -split [char]0x1f
+    if ($f.Count -lt 6) { continue }
+    $exe = $f[1]; $cmd = $f[2]; $libs = $f[3]; $envHit = $f[4]; $fdHit = $f[5]
+    $base = ($exe -split '/')[-1]; if (-not $base) { $base = ($cmd -split ' ')[0] }
+    if (-not $first) { $first = $base }
+    $tech = if ($libs -match 'libjvm') { 'java' } elseif ($libs -match 'libcoreclr') { 'dotnet' } elseif ($libs -match 'libpython') { 'python' }
+            elseif ($libs -match 'libruby') { 'ruby' } elseif ($libs -match 'libphp') { 'php' } elseif ($libs -match 'libnode') { 'nodejs' } else { $null }
+    $saveI = $script:EvInstr; $saveT = $script:EvTech; $script:EvInstr = $false; $script:EvTech = $tech
+    $c = Get-TextClassification $base $cmd @() ''
+    $script:EvInstr = $saveI; $script:EvTech = $saveT
+    if (-not $c -or $c.tech -eq 'unknown') { continue }
+    $inst = ($c.state -eq 'instrumented') -or [bool]$envHit -or [bool]$fdHit
+    if (-not $found) { $found = [pscustomobject]@{ tech = $c.tech; detail = $c.detail; kind = $c.kind; state = $c.state }; if ($inst -and $c.kind -eq 'app') { $found.state = 'instrumented' } }
+    elseif ($inst -and $found.kind -eq 'app') { $found.state = 'instrumented' }
+  }
+  if (-not $found) {
+    if ($Cls.tech -eq 'unknown' -and $first) { $Cls.detail = "$($Cls.detail) (process: $first)" }
+    return $null
+  }
+  if ($Cls.state -eq 'instrumented' -and $found.kind -eq 'app') { $found.state = 'instrumented' }
+  $found
+}
+
+function Get-DeepClassification($Cls, [scriptblock]$Runner) {
+  if (-not $Deep -or -not ($Cls.kind -eq 'app' -or $Cls.tech -eq 'unknown')) { return $Cls }
+  $lines = @(& $Runner 2>$null)
+  $m = if ($lines.Count -gt 0) { Merge-ProbeResult $Cls $lines } else { $null }
+  if ($m) { $script:DeepOk++; return $m }
+  if ($lines.Count -eq 0) { $script:DeepFail++ } else { $script:DeepOk++ }
+  $Cls
 }
 
 function New-ContainerRecord($Scope, $Ref, $Meta, $User, $Cls, $Cmd) {
@@ -399,7 +520,7 @@ function New-ContainerRecord($Scope, $Ref, $Meta, $User, $Cls, $Cmd) {
   if ($Cls.kind -eq 'app' -and $Cls.state -eq 'none') {
     switch ($Scope) {
       'docker' { $inj = ($Cls.tech -eq 'java') }
-      default  { $inj = ($Cls.tech -in 'java', 'nodejs', 'python', 'dotnet') -and $script:InstrCRs.ContainsKey(($Meta -split '\|')[1]) }
+      default  { $inj = ($Cls.tech -in 'java', 'nodejs', 'python', 'dotnet') -and [bool](Get-InstrumentationFor (($Meta -split '\|')[1])) }
     }
   }
   [pscustomobject]@{
@@ -413,16 +534,21 @@ function Find-DockerContainers {
   $ids = @(docker ps -q --no-trunc 2>$null)
   if (-not $ids) { return }
   $raw = docker inspect @ids 2>$null
+  $k8sSkipped = 0
   foreach ($c in (($raw -join "`n") | ConvertFrom-Json)) {
     $name = $c.Name.TrimStart('/')
-    if ($name -like 'k8s_*') { continue }   # Kubernetes-managed: covered by the cluster scope
+    if ($name -like 'k8s_*') { $k8sSkipped++; continue }   # Kubernetes-managed: covered by the cluster scope
     $cmd = (@($c.Config.Entrypoint) + @($c.Config.Cmd) | Where-Object { $_ }) -join ' '
     $envNames = @($c.Config.Env | ForEach-Object { ($_ -split '=', 2)[0] })
+    $script:EvInstr = $false; $script:EvTech = $null
     $cls = Get-TextClassification $c.Config.Image $cmd $envNames ''
     if (-not $cls) { continue }
+    $cid = $c.Id
+    $cls = Get-DeepClassification $cls { $script:ProbeScript | docker exec -i $cid sh -s }
     $user = if ($c.Config.User) { $c.Config.User } else { 'root' }
     New-ContainerRecord 'docker' $name $c.Id $user $cls "$($c.Config.Image) $cmd"
   }
+  if ($k8sSkipped -gt 0) { Say "  ($k8sSkipped Kubernetes-managed container(s) skipped here; choose the kubernetes scope to see them.)" }
 }
 
 # Namespaces to scan. Empty = all namespaces (one cluster-wide call).
@@ -478,6 +604,7 @@ function Find-K8sWorkloads {
   $kinds = 'deployments,statefulsets,daemonsets'
   if ($script:KFlavor -eq 'openshift') { $kinds += ',deploymentconfigs' }
   Load-InstrumentationCRs
+  Load-PodEvidence
   $scopes = if ($script:KNs.Count -eq 0) { @(, @('-A')) } else { @($script:KNs | ForEach-Object { , @('-n', $_) }) }
   foreach ($sc in $scopes) {
     $raw = & $script:K @($script:KArgs) get $kinds @sc --request-timeout=30s -o json 2>$null
@@ -492,8 +619,14 @@ function Find-K8sWorkloads {
       $ann = if ($w.spec.template.metadata.annotations) { ($w.spec.template.metadata.annotations.PSObject.Properties.Name) -join ' ' } else { '' }
       foreach ($c in $w.spec.template.spec.containers) {
         $cmd = (@($c.command) + @($c.args) | Where-Object { $_ }) -join ' '
+        $ev = $script:PodEv["$ns|$($w.metadata.name)|$($c.name)"]
+        $script:EvInstr = [bool]($ev -and $ev.instr); $script:EvTech = if ($ev) { $ev.tech } else { $null }
         $cls = Get-TextClassification $c.image $cmd @($c.env | ForEach-Object { $_.name }) $ann
         if (-not $cls) { continue }
+        if ($ev) {
+          $pod = $ev.pod; $cn = $c.name; $nsx = $ns
+          $cls = Get-DeepClassification $cls { $script:ProbeScript | & $script:K @($script:KArgs) -n $nsx exec -i $pod -c $cn --pod-running-timeout=10s -- sh -s }
+        }
         New-ContainerRecord $script:KFlavor "$ns/$($w.metadata.name)/$($c.name)" "$($w.kind)|$ns|$($w.metadata.name)|$($c.name)" '-' $cls "$($c.image) $cmd"
       }
     }
@@ -627,7 +760,7 @@ function Invoke-DockerAttach($F) {
 
 function Invoke-K8sAnnotate($F) {
   $kind, $ns, $name, $cname = $F.meta -split '\|'
-  $instr = $script:InstrCRs[$ns]
+  $instr = Get-InstrumentationFor $ns
   if (-not $instr) { Warn "$ns/${name}: no Instrumentation resource in the namespace."; return $false }
   $key = switch ($F.technology) { 'java' { 'inject-java' } 'nodejs' { 'inject-nodejs' } 'python' { 'inject-python' } 'dotnet' { 'inject-dotnet' } default { $null } }
   if (-not $key) { Warn "$ns/${name}: $($F.technology) is not auto-injectable."; return $false }
@@ -671,6 +804,13 @@ $selected = @(Select-Targets $avail)
 $k8sSelected = ($selected -contains 'kubernetes') -or ($selected -contains 'openshift')
 if ($k8sSelected) { Select-Namespaces }
 
+# Containers: offer deep inspection (read-only exec) for accurate runtime detection.
+if (-not $Deep -and -not $NoDeep -and ($k8sSelected -or ($selected -contains 'docker')) -and -not $Yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+  $reply = Read-Host "Inspect running containers for accurate runtime detection? (read-only 'exec'; needs exec permission) [y/N]"
+  if ($reply -match '^[Yy]') { $Deep = [switch]$true }
+}
+if ($NoDeep) { $Deep = [switch]$false }
+
 # Ask up-front whether already-instrumented processes should appear (default: yes).
 $showInstr = $true
 if ($HideInstrumented) { $showInstr = $false }
@@ -684,6 +824,7 @@ if ($selected -contains 'host') { $found += @(Find-Processes | Sort-Object pid) 
 if ($selected -contains 'docker') { $found += @(Find-DockerContainers) }
 if ($k8sSelected) { $found += @(Find-K8sWorkloads) }
 
+if ($script:DeepOk + $script:DeepFail -gt 0) { Say "  Deep inspection: $($script:DeepOk) container(s) inspected, $($script:DeepFail) could not be (no shell, no exec permission, or not running); those use image/spec-based detection." }
 $script:HiddenInstrumented = 0
 if (-not $showInstr) {
   $script:HiddenInstrumented = @($found | Where-Object { $_.state -eq 'instrumented' }).Count
