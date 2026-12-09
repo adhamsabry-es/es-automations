@@ -164,26 +164,48 @@ or straight from GitHub (Linux):
 curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/auto-discovery/linux.sh | bash
 ```
 
-### Automated injection (Java only)
+### Where discovery runs: host, Docker, Kubernetes, OpenShift
 
-The JVM is the only runtime Elastic can instrument in place, via `apm-agent-attach-cli` (downloaded from Maven Central and checksum-verified). Every other runtime needs a restart with new flags or packages, so for those the report prints the exact method instead of changing anything.
+Besides the host, the scripts detect a working `docker` client and a reachable Kubernetes or OpenShift cluster (`kubectl` / `oc`). If more than one place is available and you are at a terminal, you are asked where to run discovery (host, docker, kubernetes, openshift, or all). Without a terminal it defaults to the host and tells you what else was found.
 
 ```bash
-sudo ./auto-discovery/linux.sh --inject \
+./auto-discovery/linux.sh --target docker,kubernetes --context my-cluster --namespace shop
+```
+
+```powershell
+.\auto-discovery\windows.ps1 -Target docker,kubernetes -Context my-cluster -Namespace shop
+```
+
+- **Docker** classifies each running container from its image, entrypoint/command and env var names (no `exec` into containers). `k8s_*` containers are skipped; they belong to the cluster scope.
+- **Kubernetes / OpenShift** reads Deployments, StatefulSets, DaemonSets (and DeploymentConfigs on OpenShift) per container, skipping `kube-*` / `openshift*` namespaces unless you pass a namespace. It also flags workloads already annotated for the OpenTelemetry Operator or the Elastic APM attacher.
+- All of this is read-only (`get` / `inspect` / `ps`).
+
+### Automated injection
+
+| Scope | What `--inject` / `-Inject` does | Restart |
+| --- | --- | --- |
+| host | attaches the Elastic APM Java agent to JVMs with `apm-agent-attach-cli` (from Maven Central, checksum-verified) | none |
+| docker | `docker cp`s the attacher into the container and runs it there (needs `java` in the image) | none |
+| kubernetes / openshift | annotates the workload's pod template for the OpenTelemetry Operator (`instrumentation.opentelemetry.io/inject-<lang>`, Java/Node.js/Python/.NET), **only** in namespaces that already have an `Instrumentation` resource | rolling restart |
+
+Every other runtime needs a restart with new flags or packages, so the report prints the exact method instead of changing anything. It asks before each target (`--yes` / `-Yes` skips the questions).
+
+```bash
+sudo ./auto-discovery/linux.sh --inject --target host,docker \
   --apm-server-url https://my-apm:8200 --apm-api-key XXXX --environment production
 ```
 
 ```powershell
-.\auto-discovery\windows.ps1 -Inject -ApmServerUrl https://my-apm:8200 -ApmApiKey XXXX
+.\auto-discovery\windows.ps1 -Inject -Target host -ApmServerUrl https://my-apm:8200 -ApmApiKey XXXX
 ```
 
-It asks before each attach (`--yes` / `-Yes` skips the questions). Credentials are passed through a private config file rather than the command line. Notes:
+Notes:
 
-- Attachment is **not persistent**: after a JVM restarts, re-run it or add `-javaagent` permanently.
-- Linux: run as root (the attacher switches to the JVM's user) or as the JVM's own user. Windows: must run as the JVM's own user (SYSTEM services need e.g. `psexec -s`).
-- JVMs inside containers/pods are discovered only if you run the script inside the container; use the [APM Attacher for Kubernetes](https://www.elastic.co/docs/reference/apm/k8s-attacher) for pods.
+- Host and docker attachment is **not persistent**: after a JVM or container restarts, re-run it or add `-javaagent` permanently. Credentials go through a private config file, not the command line.
+- Linux host: run as root (the attacher switches to the JVM's user) or as the JVM's own user. Windows host: must run as the JVM's own user (SYSTEM services need e.g. `psexec -s`).
+- Kubernetes injection only changes workloads in namespaces with an `Instrumentation` resource; the intake URL and credentials live in that resource, so `--apm-server-url` is not used there.
 - "Attach succeeded" means the attach call completed; the agent can still refuse to start (for instance on JVM tools such as `javac`), so confirm in Kibana under Observability > APM > Services.
-- Limitations: a runtime-attached Java agent is detected on Linux only; Go detection reads the binary for the Go build marker.
+- Limitations: a runtime-attached Java agent is detected on Linux hosts only; Go detection reads the binary for the Go build marker.
 
 ## Rest of the Elastic stack
 

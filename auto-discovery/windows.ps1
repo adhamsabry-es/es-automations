@@ -9,18 +9,29 @@
 .EXAMPLE
   .\auto-discovery\windows.ps1 -Json           # machine-readable report
 .EXAMPLE
+  .\auto-discovery\windows.ps1 -Target docker,kubernetes   # choose where to discover
+.EXAMPLE
   .\auto-discovery\windows.ps1 -Inject -ApmServerUrl https://my-apm:8200 -ApmApiKey XXXX
 
   Run from an elevated PowerShell to see modules/owners of every process.
   Compatible with Windows PowerShell 5.1 and PowerShell 7+.
 
-  Discovery is strictly read-only. Injection only happens with -Inject, only for
-  JVMs (the one runtime that supports attaching without a restart), and asks per
-  process unless -Yes is given.
+  Besides the host, it detects a usable Docker client and a Kubernetes / OpenShift
+  cluster (kubectl / oc) and lets you choose which to discover. With more than one
+  available and an interactive console, it asks; otherwise it defaults to the host.
+
+  Discovery is strictly read-only. Injection only happens with -Inject and asks per
+  target unless -Yes is given:
+    host / docker          -> Elastic APM Java agent attach (JVMs only, no restart)
+    kubernetes / openshift -> annotates the workload for the OpenTelemetry Operator
+                              (rolling restart); only if an Instrumentation exists.
 #>
 [CmdletBinding()]
 param(
   [switch]$Json,
+  [ValidateSet('host', 'docker', 'kubernetes', 'openshift', 'all')][string[]]$Target,
+  [string]$Context,
+  [string]$Namespace,
   [int[]]$ProcessId,
   [switch]$Inject,
   [string]$ApmServerUrl,
@@ -34,10 +45,7 @@ param(
 $ErrorActionPreference = 'Continue'
 if ($PSVersionTable.PSVersion.Major -le 5) { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 }
 
-if ($Inject) {
-  if (-not $ApmServerUrl) { Write-Error '-Inject requires -ApmServerUrl.'; exit 2 }
-  if ($ApmApiKey -and $ApmSecretToken) { Write-Error 'Use either -ApmApiKey or -ApmSecretToken, not both.'; exit 2 }
-}
+if ($Inject -and $ApmApiKey -and $ApmSecretToken) { Write-Error 'Use either -ApmApiKey or -ApmSecretToken, not both.'; exit 2 }
 
 # In -Json mode human text goes to the host/stderr stream so stdout stays valid JSON.
 function Say([string]$Text) { if ($Json) { [Console]::Error.WriteLine($Text) } else { Write-Host $Text } }
@@ -105,6 +113,24 @@ function Get-Methods([string]$Tech) {
     $p = $line.Split('|', 4)
     [pscustomobject]@{ category = $p[0]; method = $p[1]; restart = $p[2]; how = $p[3] }
   }
+}
+
+# Extra, scope-specific methods (containers / clusters).
+function Get-ScopeMethods([string]$Scope, [string]$Tech) {
+  $lines = @()
+  switch ($Scope) {
+    'docker' {
+      if ($Tech -eq 'java') { $lines += 'APM|Elastic APM Java agent - attach CLI via docker exec|no|docker cp the attacher into the container and run it (automated by -Inject; needs java in the image)' }
+      else { $lines += "Integration|Elastic Agent: Docker (logs + metrics)|no|collect this container's logs and metrics from the host" }
+    }
+    { $_ -in 'kubernetes', 'openshift' } {
+      if ($Tech -in 'java', 'nodejs', 'python', 'dotnet', 'go') {
+        $lines += "APM|OpenTelemetry Operator / EDOT auto-instrumentation|yes (rollout)|annotate the pod template: instrumentation.opentelemetry.io/inject-$Tech=true; needs the operator + an Instrumentation resource (automated by -Inject when one exists in the namespace)"
+      }
+      $lines += 'Integration|Elastic Agent on Kubernetes (DaemonSet)|no|pod logs + metrics, with kubernetes metadata enrichment'
+    }
+  }
+  foreach ($line in $lines) { $p = $line.Split('|', 4); [pscustomobject]@{ category = $p[0]; method = $p[1]; restart = $p[2]; how = $p[3] } }
 }
 
 # --------------------------------------------------------- classification ----
@@ -240,10 +266,174 @@ function Find-Processes {
     if (-not $c) { continue }
     $owner = Get-Owner $p
     [pscustomobject]@{
+      scope = 'host'; ref = "$($p.ProcessId)"; meta = ''
       pid = [int]$p.ProcessId; user = $owner; technology = $c.tech; detail = $c.detail; kind = $c.kind
       state = $c.state; injectable = ($c.tech -eq 'java' -and $c.kind -eq 'app' -and $c.state -eq 'none')
       command = [string]$p.CommandLine; exe = [string]$p.ExecutablePath
-      methods = @(Get-Methods $c.tech)
+      methods = @(Get-ScopeMethods 'host' $c.tech) + @(Get-Methods $c.tech)
+    }
+  }
+}
+
+# ---------------------------------------------------------------- targets ----
+function Test-Cli([string]$Exe, [string[]]$CliArgs) {
+  try { & $Exe @CliArgs *> $null; return ($LASTEXITCODE -eq 0) } catch { return $false }
+}
+
+$script:K = $null; $script:KFlavor = $null; $script:KArgs = @()
+function Find-Targets {
+  $avail = @([pscustomobject]@{ name = 'host'; note = "this machine's processes" })
+  if ((Get-Command docker -ErrorAction SilentlyContinue) -and (Test-Cli docker @('info'))) {
+    $count = @(docker ps -q 2>$null).Count
+    $avail += [pscustomobject]@{ name = 'docker'; note = "$count running container(s)" }
+  }
+  $cli = if (Get-Command kubectl -ErrorAction SilentlyContinue) { 'kubectl' } elseif (Get-Command oc -ErrorAction SilentlyContinue) { 'oc' } else { $null }
+  if ($cli) {
+    $script:KArgs = if ($Context) { @('--context', $Context) } else { @() }
+    if (Test-Cli $cli (@($script:KArgs) + @('get', '--raw=/version', '--request-timeout=6s'))) {
+      $script:K = $cli; $script:KFlavor = 'kubernetes'
+      if (Test-Cli $cli (@($script:KArgs) + @('get', '--raw=/apis/route.openshift.io', '--request-timeout=6s'))) {
+        $script:KFlavor = 'openshift'
+        if (Get-Command oc -ErrorAction SilentlyContinue) { $script:K = 'oc' }
+      }
+      $ctx = (& $script:K @($script:KArgs) config current-context 2>$null)
+      $avail += [pscustomobject]@{ name = $script:KFlavor; note = "cluster reachable via $($script:K), context: $ctx" }
+    }
+  }
+  $avail
+}
+
+function Select-Targets($Avail) {
+  $names = @($Avail | ForEach-Object { $_.name })
+  if ($Target) {
+    $req = if ($Target -contains 'all') { $names } else { $Target }
+    $sel = @($req | Where-Object { $names -contains $_ })
+    foreach ($r in $req) { if ($names -notcontains $r) { Warn "Target '$r' is not available here (available: $($names -join ',')); skipping." } }
+    if (-not $sel) { Write-Error 'None of the requested targets are available.'; exit 1 }
+    return $sel
+  }
+  if ($names.Count -gt 1 -and -not $Yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+    [Console]::Error.WriteLine('')
+    [Console]::Error.WriteLine('Discovery can run on:')
+    for ($i = 0; $i -lt $Avail.Count; $i++) { [Console]::Error.WriteLine(('  {0}) {1,-11} {2}' -f ($i + 1), $Avail[$i].name, $Avail[$i].note)) }
+    [Console]::Error.WriteLine(('  {0}) {1,-11} everything above' -f ($names.Count + 1), 'all'))
+    $reply = Read-Host 'Where should discovery run? Enter numbers, comma separated [1]'
+    if (-not $reply) { $reply = '1' }
+    $sel = @()
+    foreach ($n in ($reply -split '[,\s]+' | Where-Object { $_ })) {
+      if ($n -eq "$($names.Count + 1)") { return $names }
+      if ($n -match '^\d+$' -and [int]$n -ge 1 -and [int]$n -le $names.Count) { $sel += $names[[int]$n - 1] }
+    }
+    if ($sel) { return $sel } else { return @('host') }
+  }
+  if ($names.Count -gt 1) { Say "  Also available: $(($names | Select-Object -Skip 1) -join ', ') - re-run with -Target to include them." }
+  @('host')
+}
+
+# ---------------------------------------------- containers / clusters ----
+function Get-TextClassification([string]$Image, [string]$Cmd, [string[]]$EnvNames, [string]$Annotations) {
+  $img = $Image.ToLower()
+  $name = ($img -split '/')[-1]; $name = ($name -split '[:@]')[0]
+  $tech = $null; $detail = $null; $kind = 'app'; $state = 'none'
+  switch -Regex ($name) {
+    '^elastic-agent|^elastic-otel-collector' { $tech = 'elastic-agent'; $detail = 'Elastic Agent / EDOT Collector'; $kind = 'elastic'; break }
+    '^(filebeat|metricbeat|packetbeat|auditbeat|heartbeat)$' { $tech = 'beats'; $detail = $name; $kind = 'elastic'; break }
+    '^elasticsearch' { $tech = 'elasticsearch'; $detail = 'Elasticsearch'; $kind = 'elastic'; break }
+    '^kibana'   { $tech = 'kibana'; $detail = 'Kibana'; $kind = 'elastic'; break }
+    '^logstash' { $tech = 'logstash'; $detail = 'Logstash'; $kind = 'elastic'; break }
+    '^apm-server' { $tech = 'apm-server'; $detail = 'APM Server'; $kind = 'elastic'; break }
+    '^nginx'    { $tech = 'nginx'; $detail = 'NGINX'; $kind = 'service'; break }
+    '^(httpd|apache)' { $tech = 'apache'; $detail = 'Apache HTTP Server'; $kind = 'service'; break }
+    '^(mysql|mariadb)' { $tech = 'mysql'; $detail = 'MySQL / MariaDB'; $kind = 'service'; break }
+    '^postgres' { $tech = 'postgresql'; $detail = 'PostgreSQL'; $kind = 'service'; break }
+    '^(redis|valkey)' { $tech = 'redis'; $detail = 'Redis / Valkey'; $kind = 'service'; break }
+    '^mongo'    { $tech = 'mongodb'; $detail = 'MongoDB'; $kind = 'service'; break }
+    '^rabbitmq' { $tech = 'rabbitmq'; $detail = 'RabbitMQ'; $kind = 'service'; break }
+    'kafka'     { $tech = 'kafka'; $detail = 'Apache Kafka'; $kind = 'service'; break }
+    '^mcr\.microsoft\.com/mssql|^mssql' { $tech = 'mssql'; $detail = 'Microsoft SQL Server'; $kind = 'service'; break }
+  }
+  if ($kind -ne 'app') {
+    if ($kind -eq 'elastic') { $state = 'elastic-component' }
+    return [pscustomobject]@{ tech = $tech; detail = $detail; kind = $kind; state = $state }
+  }
+  # Match on the image basename and whole command words, not the registry path.
+  $text = " $name $($Cmd.ToLower()) "
+  $tech = switch -Regex ($text) {
+    'dotnet|aspnet' { 'dotnet'; break }
+    'openjdk|temurin|corretto|tomcat|jetty|wildfly|quarkus| java |/java | -jar | jdk| jre' { 'java'; break }
+    ' node |/node | npm | yarn |pm2' { 'nodejs'; break }
+    'python|gunicorn|uvicorn|django|celery' { 'python'; break }
+    ' ruby|/ruby| rails | puma|sidekiq' { 'ruby'; break }
+    'php|wordpress|drupal' { 'php'; break }
+  }
+  if (-not $tech) { return $null }
+  $detail = switch ($tech) {
+    'java' { if ($Cmd -match 'catalina|tomcat' -or $name -match 'tomcat') { 'Apache Tomcat' } elseif ($Cmd -match 'spring') { 'Spring' } elseif ($Cmd -match '-jar') { 'Executable JAR' } else { 'JVM application' } }
+    'nodejs' { 'Node.js application' } 'python' { 'Python application' } 'dotnet' { '.NET (Core / 5+) application' }
+    'ruby' { 'Ruby application' } 'php' { 'PHP' }
+  }
+  if (($Cmd -match $InstrumentedPattern) -or ($EnvNames | Where-Object { $_ -match '^(ELASTIC_APM_|OTEL_|CORECLR_PROFILER)' }) -or
+      ($Annotations -match 'instrumentation\.opentelemetry\.io/inject-|co\.elastic\.apm/attach')) { $state = 'instrumented' }
+  [pscustomobject]@{ tech = $tech; detail = $detail; kind = $kind; state = $state }
+}
+
+$script:InstrCRs = @{}   # namespace -> first Instrumentation name
+function Load-InstrumentationCRs {
+  $script:InstrCRs = @{}
+  $raw = & $script:K @($script:KArgs) get instrumentations.opentelemetry.io -A --request-timeout=8s -o json 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $raw) { return }
+  foreach ($i in (($raw -join "`n") | ConvertFrom-Json).items) {
+    if (-not $script:InstrCRs.ContainsKey($i.metadata.namespace)) { $script:InstrCRs[$i.metadata.namespace] = $i.metadata.name }
+  }
+}
+
+function New-ContainerRecord($Scope, $Ref, $Meta, $User, $Cls, $Cmd) {
+  $inj = $false
+  if ($Cls.kind -eq 'app' -and $Cls.state -eq 'none') {
+    switch ($Scope) {
+      'docker' { $inj = ($Cls.tech -eq 'java') }
+      default  { $inj = ($Cls.tech -in 'java', 'nodejs', 'python', 'dotnet') -and $script:InstrCRs.ContainsKey(($Meta -split '\|')[1]) }
+    }
+  }
+  [pscustomobject]@{
+    scope = $Scope; ref = $Ref; meta = $Meta; pid = $null; user = $User; technology = $Cls.tech; detail = $Cls.detail
+    kind = $Cls.kind; state = $Cls.state; injectable = $inj; command = $Cmd; exe = ''
+    methods = @(Get-ScopeMethods $Scope $Cls.tech) + @(Get-Methods $Cls.tech | Where-Object { -not ($Scope -ne 'host' -and $_.method -like '*runtime attach*') })
+  }
+}
+
+function Find-DockerContainers {
+  $ids = @(docker ps -q --no-trunc 2>$null)
+  if (-not $ids) { return }
+  $raw = docker inspect @ids 2>$null
+  foreach ($c in (($raw -join "`n") | ConvertFrom-Json)) {
+    $name = $c.Name.TrimStart('/')
+    if ($name -like 'k8s_*') { continue }   # Kubernetes-managed: covered by the cluster scope
+    $cmd = (@($c.Config.Entrypoint) + @($c.Config.Cmd) | Where-Object { $_ }) -join ' '
+    $envNames = @($c.Config.Env | ForEach-Object { ($_ -split '=', 2)[0] })
+    $cls = Get-TextClassification $c.Config.Image $cmd $envNames ''
+    if (-not $cls) { continue }
+    $user = if ($c.Config.User) { $c.Config.User } else { 'root' }
+    New-ContainerRecord 'docker' $name $c.Id $user $cls "$($c.Config.Image) $cmd"
+  }
+}
+
+function Find-K8sWorkloads {
+  $kinds = 'deployments,statefulsets,daemonsets'
+  if ($script:KFlavor -eq 'openshift') { $kinds += ',deploymentconfigs' }
+  $scopeArgs = if ($Namespace) { @('-n', $Namespace) } else { @('-A') }
+  Load-InstrumentationCRs
+  $raw = & $script:K @($script:KArgs) get $kinds @scopeArgs --request-timeout=30s -o json 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $raw) { Warn 'Could not list workloads (RBAC? try -Namespace).'; return }
+  foreach ($w in (($raw -join "`n") | ConvertFrom-Json).items) {
+    $ns = $w.metadata.namespace
+    if (-not $Namespace -and ($ns -like 'kube-*' -or $ns -eq 'openshift' -or $ns -like 'openshift-*')) { continue }
+    $ann = if ($w.spec.template.metadata.annotations) { ($w.spec.template.metadata.annotations.PSObject.Properties.Name) -join ' ' } else { '' }
+    foreach ($c in $w.spec.template.spec.containers) {
+      $cmd = (@($c.command) + @($c.args) | Where-Object { $_ }) -join ' '
+      $cls = Get-TextClassification $c.image $cmd @($c.env | ForEach-Object { $_.name }) $ann
+      if (-not $cls) { continue }
+      New-ContainerRecord $script:KFlavor "$ns/$($w.metadata.name)/$($c.name)" "$($w.kind)|$ns|$($w.metadata.name)|$($c.name)" '-' $cls "$($c.image) $cmd"
     }
   }
 }
@@ -251,26 +441,27 @@ function Find-Processes {
 # ---------------------------------------------------------------- reports ----
 function Show-StateLabel([string]$s) { switch ($s) { 'none' { 'not instrumented' } 'instrumented' { 'already instrumented' } default { 'elastic component' } } }
 
-function Show-Report($Found) {
+function Show-Report($Found, $Avail, $Selected) {
   $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
   Section 'Host'
   Say "  Hostname : $env:COMPUTERNAME"
   Say "  OS       : $((Get-CimInstance Win32_OperatingSystem).Caption)"
   Say "  Run as   : $([Security.Principal.WindowsIdentity]::GetCurrent().Name)$(if (-not $isAdmin) { ' - not elevated: module/owner checks may be incomplete' })"
+  Say "  Scopes   : $($Selected -join ',')  (available: $((@($Avail | ForEach-Object { $_.name })) -join ','))"
 
-  Section "Discovered processes ($(@($Found).Count))"
+  Section "Discovered ($(@($Found).Count))"
   if (-not $Found) { Say '  Nothing instrumentable found.'; return }
-  Say ('  {0,-8} {1,-24} {2,-17} {3,-40} {4,-20} {5}' -f 'PID', 'USER', 'TECH', 'DETAIL', 'STATE', 'INJECTABLE')
+  $fmt = '  {0,-11} {1,-34} {2,-14} {3,-17} {4,-26} {5,-20} {6}'
+  Say ($fmt -f 'SCOPE', 'PID / NAME', 'USER', 'TECH', 'DETAIL', 'STATE', 'INJECTABLE')
+  function Cut([string]$t, [int]$n) { if ($t.Length -gt $n) { $t.Substring(0, $n - 3) + '...' } else { $t } }
   foreach ($f in $Found) {
-    $d = if ($f.detail.Length -gt 40) { $f.detail.Substring(0, 39) + '...' } else { $f.detail }
-    $u = if ($f.user.Length -gt 24) { $f.user.Substring(0, 23) + '...' } else { $f.user }
-    Say ('  {0,-8} {1,-24} {2,-17} {3,-40} {4,-20} {5}' -f $f.pid, $u, $f.technology, $d, (Show-StateLabel $f.state), $(if ($f.injectable) { 'yes' } else { 'no' }))
+    Say ($fmt -f $f.scope, (Cut $f.ref 34), (Cut $f.user 14), $f.technology, (Cut $f.detail 26), (Show-StateLabel $f.state), $(if ($f.injectable) { 'yes' } else { 'no' }))
   }
 
   Section 'Instrumentation methods per technology'
-  foreach ($grp in ($Found | Group-Object technology)) {
+  foreach ($grp in ($Found | Group-Object { "$($_.scope) / $($_.technology)" })) {
     Say ''
-    Say "  $($grp.Name)  (PIDs: $(($grp.Group | ForEach-Object { $_.pid }) -join ', '))"
+    Say "  $($grp.Name)  ($(Cut (($grp.Group | ForEach-Object { $_.ref }) -join ', ') 90))"
     foreach ($m in $grp.Group[0].methods) {
       Say "    [$($m.category)] $($m.method)"
       Say "        restart: $($m.restart) | $($m.how)"
@@ -344,22 +535,79 @@ function Invoke-JavaAttach($F) {
   $false
 }
 
+function Invoke-DockerAttach($F) {
+  $cid = $F.meta
+  docker exec $cid sh -c 'command -v java' *> $null
+  if ($LASTEXITCODE -ne 0) { Warn "$($F.ref): no 'java' on the container PATH; cannot run the attacher inside it."; return $false }
+  docker cp $script:AttachJar "${cid}:/tmp/apm-agent-attach-cli.jar" | Out-Null
+  if ($LASTEXITCODE -ne 0) { Warn "$($F.ref): docker cp failed."; return $false }
+  $a = @('--include-all', '--config', "server_url=$ApmServerUrl")
+  if ($Environment) { $a += @('--config', "environment=$Environment") }
+  if ($ApmApiKey -or $ApmSecretToken) {
+    $conf = Join-Path $script:StateDir "elastic-apm-$($F.ref).properties"
+    $lines = @(); if ($ApmApiKey) { $lines += "api_key=$ApmApiKey" }; if ($ApmSecretToken) { $lines += "secret_token=$ApmSecretToken" }
+    Set-Content -Path $conf -Value $lines -Encoding ASCII
+    docker cp $conf "${cid}:/tmp/elastic-apm.properties" | Out-Null
+    Remove-Item $conf -Force
+    $uid = (docker exec $cid sh -c 'stat -c %u /proc/1' 2>$null); if (-not $uid) { $uid = 0 }
+    docker exec -u 0 $cid sh -c "chown $uid /tmp/elastic-apm.properties && chmod 600 /tmp/elastic-apm.properties" *> $null
+    if ($LASTEXITCODE -ne 0) { docker exec -u 0 $cid chmod 644 /tmp/elastic-apm.properties *> $null }
+    $a += @('--config', 'config_file=/tmp/elastic-apm.properties')
+  }
+  Say "  Attaching inside container $($F.ref)"
+  docker exec $cid java -jar /tmp/apm-agent-attach-cli.jar @a 2>&1 | ForEach-Object { [Console]::Error.WriteLine($_) }
+  if ($LASTEXITCODE -eq 0) { Say "  $($F.ref): attach command completed (lost when the container restarts)."; return $true }
+  Warn "$($F.ref): attach failed (JRE without jdk.attach, or a non-root user without access to the JVM?)."
+  $false
+}
+
+function Invoke-K8sAnnotate($F) {
+  $kind, $ns, $name, $cname = $F.meta -split '\|'
+  $instr = $script:InstrCRs[$ns]
+  if (-not $instr) { Warn "$ns/${name}: no Instrumentation resource in the namespace."; return $false }
+  $key = switch ($F.technology) { 'java' { 'inject-java' } 'nodejs' { 'inject-nodejs' } 'python' { 'inject-python' } 'dotnet' { 'inject-dotnet' } default { $null } }
+  if (-not $key) { Warn "$ns/${name}: $($F.technology) is not auto-injectable."; return $false }
+  $patch = @{ spec = @{ template = @{ metadata = @{ annotations = @{
+    "instrumentation.opentelemetry.io/$key" = $instr
+    'instrumentation.opentelemetry.io/container-names' = $cname } } } } } | ConvertTo-Json -Depth 8 -Compress
+  $file = Join-Path $env:TEMP "ad-patch-$([guid]::NewGuid().ToString('N')).json"   # avoids PS 5.1 native-arg quoting issues
+  Set-Content -Path $file -Value $patch -Encoding ASCII
+  try {
+    Say "  Annotating $($kind.ToLower())/$name in $ns (Instrumentation: $instr) - this triggers a rolling restart"
+    & $script:K @($script:KArgs) -n $ns patch $kind.ToLower() $name --type merge --patch-file $file 2>&1 | ForEach-Object { [Console]::Error.WriteLine($_) }
+    if ($LASTEXITCODE -ne 0) { Warn "$ns/${name}: patch failed (RBAC?)."; return $false }
+  } finally { Remove-Item $file -Force -ErrorAction SilentlyContinue }
+  Say "  $ns/${name}: annotated. Undo by removing the instrumentation.opentelemetry.io/* annotations from the pod template."
+  $true
+}
+
 function Invoke-Injection($Found) {
-  Section "Injection (Elastic APM Java agent -> $ApmServerUrl)"
+  Section 'Injection'
   $targets = @($Found | Where-Object { $_.injectable })
-  if ($targets.Count -eq 0) { Say '  No injectable (uninstrumented) JVMs found.'; return }
-  if (-not (Initialize-Attacher)) { return }
+  if ($targets.Count -eq 0) { Say '  Nothing injectable (JVMs on host/docker; Java/Node/Python/.NET workloads in a namespace with an Instrumentation resource).'; return }
+  $needJar = [bool]($targets | Where-Object { $_.scope -in 'host', 'docker' })
+  $jarOk = $false
+  if ($needJar) {
+    if (-not $ApmServerUrl) { Warn 'Host/docker injection needs -ApmServerUrl; skipping those.' }
+    else { $jarOk = Initialize-Attacher }
+  }
   $ok = 0; $fail = 0
   foreach ($t in $targets) {
-    $cmd = if ($t.command.Length -gt 70) { $t.command.Substring(0, 70) } else { $t.command }
-    if (-not (Confirm-Action "Attach to PID $($t.pid) [$($t.detail)] $cmd?")) { Say "  Skipped PID $($t.pid)."; continue }
-    if (Invoke-JavaAttach $t) { $ok++ } else { $fail++ }
+    if ($t.scope -in 'host', 'docker' -and -not $jarOk) { continue }
+    if (-not (Confirm-Action "Inject into $($t.scope) $($t.ref) [$($t.detail)]?")) { Say "  Skipped $($t.ref)."; continue }
+    $r = switch ($t.scope) { 'host' { Invoke-JavaAttach $t } 'docker' { Invoke-DockerAttach $t } default { Invoke-K8sAnnotate $t } }
+    if ($r) { $ok++ } else { $fail++ }
   }
-  Say "  Done: $ok attached, $fail failed. Check Kibana > Observability > APM > Services."
+  Say "  Done: $ok succeeded, $fail failed. Check Kibana > Observability > APM > Services."
 }
 
 # ------------------------------------------------------------------- main ----
-$found = @(Find-Processes | Sort-Object pid)
-if ($Json) { [pscustomobject]@{ host = $env:COMPUTERNAME; processes = $found } | ConvertTo-Json -Depth 6 } else { Show-Report $found }
+$avail = @(Find-Targets)
+$selected = @(Select-Targets $avail)
+$found = @()
+if ($selected -contains 'host') { $found += @(Find-Processes | Sort-Object pid) }
+if ($selected -contains 'docker') { $found += @(Find-DockerContainers) }
+if ($selected -contains 'kubernetes' -or $selected -contains 'openshift') { $found += @(Find-K8sWorkloads) }
+if ($Json) { [pscustomobject]@{ host = $env:COMPUTERNAME; scopes = ($selected -join ','); processes = $found } | ConvertTo-Json -Depth 6 } else { Show-Report $found $avail $selected }
 if ($Inject) { Invoke-Injection $found }
 exit 0

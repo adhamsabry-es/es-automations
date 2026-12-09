@@ -7,15 +7,22 @@
 #   ./auto-discovery/linux.sh                      # discover + report (read-only)
 #   ./auto-discovery/linux.sh --json               # machine-readable report
 #   sudo ./auto-discovery/linux.sh                 # root sees every process' libs/env
+#   ./auto-discovery/linux.sh --target docker,kubernetes   # pick where to discover
 #   ./auto-discovery/linux.sh --inject \
 #       --apm-server-url https://my-apm:8200 --apm-api-key XXXX
 #
 # or straight from GitHub:
 #   curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/auto-discovery/linux.sh | bash
 #
-# Discovery is strictly read-only. Injection only happens with --inject, only
-# for JVMs (the one runtime that supports attaching without a restart), and
-# asks per process unless --yes is given.
+# Besides the host, it detects a usable Docker client and a Kubernetes /
+# OpenShift cluster (kubectl / oc) and lets you choose which to discover.
+#
+# Discovery is strictly read-only. Injection only happens with --inject and
+# asks per target unless --yes is given:
+#   host / docker  -> Elastic APM Java agent attach (JVMs only, no restart)
+#   kubernetes /
+#   openshift      -> annotates the workload for the OpenTelemetry Operator
+#                     (rolling restart); only if an Instrumentation exists.
 
 set -uo pipefail
 
@@ -30,18 +37,27 @@ APM_API_KEY=""
 APM_ENV=""
 ATTACH_VERSION="latest"
 ONLY_PIDS=""
+TARGETS=""          # host,docker,kubernetes,openshift,all (empty = ask / host)
+KCONTEXT=""
+NAMESPACE=""
 
 usage() {
   cat <<'EOF'
 Usage: linux.sh [options]
 
 Discovery (default, read-only):
+  --target <list>          Where to discover: host, docker, kubernetes, openshift, all
+                           (comma separated). Default: ask when more than one is
+                           available and a terminal is attached, otherwise host.
+  --context <name>         kubectl/oc context to use
+  --namespace <ns>         Only this namespace (default: all non-system namespaces)
   --json                   Print the report as JSON instead of text
-  --pid <pid[,pid...]>     Only look at these PIDs
+  --pid <pid[,pid...]>     Only look at these host PIDs
 
-Injection (Java only, opt-in):
-  --inject                 Attach the Elastic APM Java agent to discovered JVMs
-  --apm-server-url <url>   APM / managed OTLP-compatible intake URL   (required with --inject)
+Injection (opt-in):
+  --inject                 host/docker: attach the Elastic APM Java agent to JVMs
+                           kubernetes/openshift: annotate workloads for the OTel Operator
+  --apm-server-url <url>   APM intake URL (required for host/docker injection)
   --apm-api-key <key>      API key for the intake                     (or --apm-secret-token)
   --apm-secret-token <t>   Secret token for the intake
   --environment <name>     service.environment, e.g. production
@@ -55,6 +71,9 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --json) JSON=true ;;
+    --target) TARGETS="${2:-}"; shift ;;
+    --context) KCONTEXT="${2:-}"; shift ;;
+    --namespace|-n) NAMESPACE="${2:-}"; shift ;;
     --pid) ONLY_PIDS=",${2:-},"; shift ;;
     --inject) INJECT=true ;;
     --apm-server-url) APM_URL="${2:-}"; shift ;;
@@ -72,14 +91,13 @@ done
 [[ "$(uname -s)" == "Linux" || "$PROC_ROOT" != "/proc" ]] || { echo "ERROR: this script is for Linux; use windows.ps1 on Windows." >&2; exit 1; }
 [[ -d "$PROC_ROOT" ]] || { echo "ERROR: $PROC_ROOT not found." >&2; exit 1; }
 
-if $INJECT; then
-  [[ -n "$APM_URL" ]] || { echo "ERROR: --inject requires --apm-server-url." >&2; exit 2; }
-  [[ -n "$APM_API_KEY" && -n "$APM_SECRET" ]] && { echo "ERROR: use either --apm-api-key or --apm-secret-token, not both." >&2; exit 2; }
+if $INJECT && [[ -n "$APM_API_KEY" && -n "$APM_SECRET" ]]; then
+  echo "ERROR: use either --apm-api-key or --apm-secret-token, not both." >&2; exit 2
 fi
 
 # ------------------------------------------------------------- data model ----
 # Parallel arrays, one entry per discovered process (bash 3.2-compatible).
-R_PID=(); R_USER=(); R_TECH=(); R_DETAIL=(); R_KIND=(); R_STATE=(); R_INJ=(); R_CMD=()
+R_SCOPE=(); R_REF=(); R_META=(); R_PID=(); R_USER=(); R_TECH=(); R_DETAIL=(); R_KIND=(); R_STATE=(); R_INJ=(); R_CMD=()
 
 # ---------------------------------------------------------------- helpers ----
 
@@ -111,6 +129,121 @@ truncate_str() {
 }
 
 # ---------------------------------------------------------- classification ----
+# Framework / product refinement. Uses and updates TECH, DETAIL, KIND, STATE.
+refine() {
+  local cmd="$1" base="$2"
+  case "$TECH" in
+    java)
+      case "$cmd" in
+        *org.elasticsearch.bootstrap*)        DETAIL="Elasticsearch";    KIND="elastic"; STATE="elastic-component"; TECH="elasticsearch" ;;
+        *org.logstash*|*logstash-core*)        DETAIL="Logstash";         KIND="elastic"; STATE="elastic-component"; TECH="logstash" ;;
+        *org.apache.catalina*|*catalina.base*) DETAIL="Apache Tomcat" ;;
+        *org.eclipse.jetty*|*jetty-start*)     DETAIL="Jetty" ;;
+        *jboss-modules*|*wildfly*)             DETAIL="WildFly / JBoss EAP" ;;
+        *weblogic*)                            DETAIL="Oracle WebLogic" ;;
+        *websphere*|*com.ibm.ws*)              DETAIL="IBM WebSphere" ;;
+        *kafka.Kafka*)                         DETAIL="Apache Kafka broker"; KIND="service"; TECH="kafka" ;;
+        *QuorumPeerMain*)                      DETAIL="Apache ZooKeeper";    KIND="service"; TECH="zookeeper" ;;
+        *CassandraDaemon*)                     DETAIL="Apache Cassandra";    KIND="service"; TECH="cassandra" ;;
+        *jenkins.war*|*hudson.*)               DETAIL="Jenkins" ;;
+        *solr*start.jar*|*org.apache.solr*)    DETAIL="Apache Solr" ;;
+        *io.quarkus*|*quarkus-run*)            DETAIL="Quarkus" ;;
+        *spring*|*org.springframework*)        DETAIL="Spring" ;;
+        *-jar*)                                DETAIL="Executable JAR" ;;
+        *)                                     DETAIL="JVM application" ;;
+      esac ;;
+    nodejs)
+      case "$cmd" in
+        *kibana*)             DETAIL="Kibana"; KIND="elastic"; STATE="elastic-component"; TECH="kibana" ;;
+        *next*)               DETAIL="Next.js" ;;
+        *nest*)               DETAIL="NestJS" ;;
+        *express*)            DETAIL="Express" ;;
+        *pm2*)                DETAIL="PM2-managed app" ;;
+        *)                    DETAIL="Node.js application" ;;
+      esac ;;
+    python)
+      case "$cmd $base" in
+        *gunicorn*|*uvicorn*|*hypercorn*) DETAIL="ASGI/WSGI server" ;;
+        *uwsgi*)              DETAIL="uWSGI" ;;
+        *celery*)             DETAIL="Celery worker" ;;
+        *manage.py*|*django*) DETAIL="Django" ;;
+        *flask*)              DETAIL="Flask" ;;
+        *fastapi*)            DETAIL="FastAPI" ;;
+        *)                    DETAIL="Python application" ;;
+      esac ;;
+    dotnet)  DETAIL=".NET (Core / 5+) application" ;;
+    ruby)    case "$cmd" in *rails*|*puma*) DETAIL="Rails / Rack" ;; *sidekiq*) DETAIL="Sidekiq" ;; *) DETAIL="Ruby application" ;; esac ;;
+    php)     case "$base" in php-fpm*) DETAIL="PHP-FPM" ;; *) DETAIL="PHP" ;; esac ;;
+  esac
+
+}
+
+# Does a command line already load an Elastic / OTel agent?
+instrumented_cmd() {
+  case "$1" in
+    *elastic-apm*|*elastic-otel*|*opentelemetry-javaagent*|*opentelemetry-instrument*|*@elastic/opentelemetry-node*|*elastic-apm-node*|*splunk-otel*|*dd-java-agent*) return 0 ;;
+  esac
+  return 1
+}
+
+# Classify a container / workload from its image and command (no /proc access).
+#   classify_text <image> <command+args> <env var names> <annotation keys>
+classify_text() {
+  local img cmd="$2" envs="$3" ann="$4" name text
+  img="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+  name="${img##*/}"; name="${name%%[:@]*}"
+  text="$img $(printf '%s' "$cmd" | tr 'A-Z' 'a-z')"
+  TECH=""; DETAIL=""; KIND="app"; STATE="none"
+
+  case "$name" in
+    elastic-agent*|elastic-otel-collector*) TECH="elastic-agent"; DETAIL="Elastic Agent / EDOT Collector"; KIND="elastic" ;;
+    filebeat|metricbeat|packetbeat|auditbeat|heartbeat) TECH="beats"; DETAIL="$name"; KIND="elastic" ;;
+    elasticsearch*) TECH="elasticsearch"; DETAIL="Elasticsearch"; KIND="elastic" ;;
+    kibana*)        TECH="kibana"; DETAIL="Kibana"; KIND="elastic" ;;
+    logstash*)      TECH="logstash"; DETAIL="Logstash"; KIND="elastic" ;;
+    apm-server*)    TECH="apm-server"; DETAIL="APM Server"; KIND="elastic" ;;
+    nginx*)         TECH="nginx"; DETAIL="NGINX"; KIND="service" ;;
+    httpd*|apache*) TECH="apache"; DETAIL="Apache HTTP Server"; KIND="service" ;;
+    haproxy*)       TECH="haproxy"; DETAIL="HAProxy"; KIND="service" ;;
+    mysql*|mariadb*) TECH="mysql"; DETAIL="MySQL / MariaDB"; KIND="service" ;;
+    postgres*|postgis*) TECH="postgresql"; DETAIL="PostgreSQL"; KIND="service" ;;
+    redis*|valkey*) TECH="redis"; DETAIL="Redis / Valkey"; KIND="service" ;;
+    mongo*)         TECH="mongodb"; DETAIL="MongoDB"; KIND="service" ;;
+    rabbitmq*)      TECH="rabbitmq"; DETAIL="RabbitMQ"; KIND="service" ;;
+    memcached*)     TECH="memcached"; DETAIL="Memcached"; KIND="service" ;;
+    etcd*)          TECH="etcd"; DETAIL="etcd"; KIND="service" ;;
+    *kafka*)        TECH="kafka"; DETAIL="Apache Kafka"; KIND="service" ;;
+    zookeeper*)     TECH="zookeeper"; DETAIL="Apache ZooKeeper"; KIND="service" ;;
+    cassandra*)     TECH="cassandra"; DETAIL="Apache Cassandra"; KIND="service" ;;
+    traefik*)       TECH="traefik"; DETAIL="Traefik"; KIND="service" ;;
+    envoy*)         TECH="envoy"; DETAIL="Envoy proxy"; KIND="service" ;;
+    prometheus*)    TECH="prometheus"; DETAIL="Prometheus"; KIND="service" ;;
+  esac
+  if [[ "$KIND" != "app" ]]; then
+    [[ "$KIND" == "elastic" ]] && STATE="elastic-component"
+    return 0
+  fi
+
+  # Match on the image's basename and whole command words, not the registry path.
+  text=" $name $(printf '%s' "$cmd" | tr 'A-Z' 'a-z') "
+  case "$text" in
+    *dotnet*|*aspnet*)                                                TECH="dotnet" ;;
+    *openjdk*|*temurin*|*corretto*|*tomcat*|*jetty*|*wildfly*|*quarkus*|*\ java\ *|*/java\ *|*\ -jar\ *|*\ jdk*|*\ jre*) TECH="java" ;;
+    *\ node\ *|*/node\ *|*\ npm\ *|*\ yarn\ *|*pm2*)                TECH="nodejs" ;;
+    *python*|*gunicorn*|*uvicorn*|*django*|*celery*)                  TECH="python" ;;
+    *\ ruby*|*/ruby*|*\ rails\ *|*\ puma*|*sidekiq*)                  TECH="ruby" ;;
+    *php*|*wordpress*|*drupal*)                                       TECH="php" ;;
+  esac
+  [[ -n "$TECH" ]] || return 1
+  refine "$cmd" "$name"
+
+  if instrumented_cmd "$cmd" || [[ " $envs " == *" ELASTIC_APM_"* || " $envs " == *" OTEL_"* || "$envs" == *"CORECLR_PROFILER"* ]] \
+     || [[ "$ann" == *"instrumentation.opentelemetry.io/inject-"* || "$ann" == *"co.elastic.apm/attach"* ]]; then
+    [[ "$KIND" == "app" ]] && STATE="instrumented"
+  fi
+  return 0
+}
+
 # Sets: TECH (runtime or product id), DETAIL (framework / product),
 #       KIND (app | service | elastic), STATE (none | instrumented | elastic-component)
 classify() {
@@ -185,57 +318,11 @@ classify() {
 
   [[ -n "$TECH" ]] || return 1
 
-  # --- Framework / product refinement ---------------------------------------
-  case "$TECH" in
-    java)
-      case "$cmd" in
-        *org.elasticsearch.bootstrap*)        DETAIL="Elasticsearch";    KIND="elastic"; STATE="elastic-component"; TECH="elasticsearch" ;;
-        *org.logstash*|*logstash-core*)        DETAIL="Logstash";         KIND="elastic"; STATE="elastic-component"; TECH="logstash" ;;
-        *org.apache.catalina*|*catalina.base*) DETAIL="Apache Tomcat" ;;
-        *org.eclipse.jetty*|*jetty-start*)     DETAIL="Jetty" ;;
-        *jboss-modules*|*wildfly*)             DETAIL="WildFly / JBoss EAP" ;;
-        *weblogic*)                            DETAIL="Oracle WebLogic" ;;
-        *websphere*|*com.ibm.ws*)              DETAIL="IBM WebSphere" ;;
-        *kafka.Kafka*)                         DETAIL="Apache Kafka broker"; KIND="service"; TECH="kafka" ;;
-        *QuorumPeerMain*)                      DETAIL="Apache ZooKeeper";    KIND="service"; TECH="zookeeper" ;;
-        *CassandraDaemon*)                     DETAIL="Apache Cassandra";    KIND="service"; TECH="cassandra" ;;
-        *jenkins.war*|*hudson.*)               DETAIL="Jenkins" ;;
-        *solr*start.jar*|*org.apache.solr*)    DETAIL="Apache Solr" ;;
-        *io.quarkus*|*quarkus-run*)            DETAIL="Quarkus" ;;
-        *spring*|*org.springframework*)        DETAIL="Spring" ;;
-        *-jar*)                                DETAIL="Executable JAR" ;;
-        *)                                     DETAIL="JVM application" ;;
-      esac ;;
-    nodejs)
-      case "$cmd" in
-        *kibana*)             DETAIL="Kibana"; KIND="elastic"; STATE="elastic-component"; TECH="kibana" ;;
-        *next*)               DETAIL="Next.js" ;;
-        *nest*)               DETAIL="NestJS" ;;
-        *express*)            DETAIL="Express" ;;
-        *pm2*)                DETAIL="PM2-managed app" ;;
-        *)                    DETAIL="Node.js application" ;;
-      esac ;;
-    python)
-      case "$cmd $base" in
-        *gunicorn*|*uvicorn*|*hypercorn*) DETAIL="ASGI/WSGI server" ;;
-        *uwsgi*)              DETAIL="uWSGI" ;;
-        *celery*)             DETAIL="Celery worker" ;;
-        *manage.py*|*django*) DETAIL="Django" ;;
-        *flask*)              DETAIL="Flask" ;;
-        *fastapi*)            DETAIL="FastAPI" ;;
-        *)                    DETAIL="Python application" ;;
-      esac ;;
-    dotnet)  DETAIL=".NET (Core / 5+) application" ;;
-    ruby)    case "$cmd" in *rails*|*puma*) DETAIL="Rails / Rack" ;; *sidekiq*) DETAIL="Sidekiq" ;; *) DETAIL="Ruby application" ;; esac ;;
-    php)     case "$base" in php-fpm*) DETAIL="PHP-FPM" ;; *) DETAIL="PHP" ;; esac ;;
-  esac
+  refine "$cmd" "$base"
 
   # --- Already instrumented? --------------------------------------------------
   if [[ "$KIND" == "app" ]]; then
-    case "$cmd" in
-      *elastic-apm*|*elastic-otel*|*opentelemetry-javaagent*|*opentelemetry-instrument*|*@elastic/opentelemetry-node*|*elastic-apm-node*|*splunk-otel*|*dd-java-agent*)
-        STATE="instrumented" ;;
-    esac
+    instrumented_cmd "$cmd" && STATE="instrumented"
     if [[ "$STATE" == "none" ]]; then
       # Environment-based config (own processes / root only).
       env_hit="$(tr '\0' '\n' <"$PROC_ROOT/$pid/environ" 2>/dev/null \
@@ -250,9 +337,6 @@ classify() {
   fi
   return 0
 }
-
-# Is this a technology we can attach to without restarting? (Only the JVM.)
-can_inject() { [[ "$1" == "java" && "$2" == "app" ]]; }
 
 # ---------------------------------------------------- instrumentation catalog ----
 # Prints "CATEGORY|Method|Restart?|How" lines for a technology.
@@ -314,23 +398,154 @@ methods_for() {
   esac
 }
 
+# ---------------------------------------------------------------- targets ----
+# Which places can we discover in? Always the host; plus Docker, Kubernetes and
+# OpenShift when a working client is found.
+AVAIL=()           # e.g. host docker kubernetes
+AVAIL_NOTE=()      # human-readable note per entry
+K=""               # kubectl or oc
+KCTX=()            # --context args
+K_FLAVOR=""        # kubernetes | openshift
+DOCKER_COUNT=0
+
+in_list() { [[ ",$1," == *",$2,"* ]]; }
+
+detect_targets() {
+  AVAIL=(host); AVAIL_NOTE=("this machine's processes")
+
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    DOCKER_COUNT="$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')"
+    AVAIL+=(docker); AVAIL_NOTE+=("$DOCKER_COUNT running container(s)")
+  fi
+
+  local cli=""
+  command -v kubectl >/dev/null 2>&1 && cli="kubectl"
+  [[ -z "$cli" ]] && command -v oc >/dev/null 2>&1 && cli="oc"
+  if [[ -n "$cli" ]]; then
+    K="$cli"; KCTX=(); [[ -n "$KCONTEXT" ]] && KCTX=(--context "$KCONTEXT")
+    if "$K" ${KCTX[@]+"${KCTX[@]}"} get --raw=/version --request-timeout=6s >/dev/null 2>&1; then
+      K_FLAVOR="kubernetes"
+      if "$K" ${KCTX[@]+"${KCTX[@]}"} get --raw=/apis/route.openshift.io --request-timeout=6s >/dev/null 2>&1; then
+        K_FLAVOR="openshift"
+        command -v oc >/dev/null 2>&1 && K="oc"
+      fi
+      AVAIL+=("$K_FLAVOR"); AVAIL_NOTE+=("cluster reachable via $K, context: $("$K" ${KCTX[@]+"${KCTX[@]}"} config current-context 2>/dev/null || echo default)")
+    else
+      K=""
+    fi
+  fi
+}
+
+# Fills SELECTED (comma list) from --target, a prompt, or the default (host).
+choose_targets() {
+  local i req="$TARGETS" avail_list="" reply
+  for t in "${AVAIL[@]}"; do avail_list+="${avail_list:+,}$t"; done
+
+  if [[ -n "$req" ]]; then
+    [[ "$req" == "all" ]] && req="$avail_list"
+    SELECTED=""
+    for t in ${req//,/ }; do
+      case "$t" in
+        k8s|kube) t="kubernetes" ;;
+        ocp) t="openshift" ;;
+      esac
+      if in_list "$avail_list" "$t"; then SELECTED+="${SELECTED:+,}$t"
+      else warn "Target '$t' is not available here (available: $avail_list); skipping."; fi
+    done
+    [[ -n "$SELECTED" ]] || { echo "ERROR: none of the requested targets are available." >&2; exit 1; }
+    return
+  fi
+
+  if (( ${#AVAIL[@]} > 1 )) && ! $ASSUME_YES && { : </dev/tty; } 2>/dev/null; then
+    {
+      printf '\nDiscovery can run on:\n'
+      for ((i=0; i<${#AVAIL[@]}; i++)); do printf '  %d) %-11s %s\n' $((i+1)) "${AVAIL[i]}" "${AVAIL_NOTE[i]}"; done
+      printf '  %d) %-11s everything above\n' $((${#AVAIL[@]}+1)) all
+    } >&2
+    read -r -p "Where should discovery run? Enter numbers, comma separated [1]: " reply </dev/tty >&2 || true
+    reply="${reply:-1}"
+    SELECTED=""
+    for n in ${reply//,/ }; do
+      if [[ "$n" == "$((${#AVAIL[@]}+1))" ]]; then SELECTED="$avail_list"; break; fi
+      if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#AVAIL[@]} )); then SELECTED+="${SELECTED:+,}${AVAIL[n-1]}"; fi
+    done
+    [[ -n "$SELECTED" ]] || SELECTED="host"
+    return
+  fi
+
+  SELECTED="host"
+  if (( ${#AVAIL[@]} > 1 )); then
+    info "Also available: ${avail_list#host,} - re-run with --target to include them."
+  fi
+}
+
 # ------------------------------------------------------------- discovery ----
-discover() {
+# add_record scope ref meta pid user  (TECH/DETAIL/KIND/STATE already set) cmd
+add_record() {
+  local scope="$1" ref="$2" meta="$3" pid="$4" user="$5" cmd="$6" inj="no"
+  case "$scope" in
+    host|docker) [[ "$TECH" == "java" && "$KIND" == "app" && "$STATE" == "none" ]] && inj="yes" ;;
+    kubernetes|openshift)
+      if [[ "$KIND" == "app" && "$STATE" == "none" ]]; then
+        case "$TECH" in java|nodejs|python|dotnet) [[ -n "$(instrumentation_for "${meta#*|}")" ]] && inj="yes" ;; esac
+      fi ;;
+  esac
+  R_SCOPE+=("$scope"); R_REF+=("$ref"); R_META+=("$meta"); R_PID+=("$pid"); R_USER+=("$user")
+  R_TECH+=("$TECH"); R_DETAIL+=("$DETAIL"); R_KIND+=("$KIND"); R_STATE+=("$STATE"); R_INJ+=("$inj"); R_CMD+=("$cmd")
+}
+
+discover_host() {
   local d pid
   for d in "$PROC_ROOT"/[0-9]*; do
     pid="${d##*/}"
     [[ "$pid" == "$$" ]] && continue
     [[ -z "$ONLY_PIDS" || "$ONLY_PIDS" == *",$pid,"* ]] || continue
     classify "$pid" || continue
-    R_PID+=("$pid")
-    R_USER+=("$(pid_user "$pid")")
-    R_TECH+=("$TECH")
-    R_DETAIL+=("$DETAIL")
-    R_KIND+=("$KIND")
-    R_STATE+=("$STATE")
-    if can_inject "$TECH" "$KIND" && [[ "$STATE" == "none" ]]; then R_INJ+=("yes"); else R_INJ+=("no"); fi
-    R_CMD+=("$(read_cmdline "$pid")")
+    add_record host "$pid" "" "$pid" "$(pid_user "$pid")" "$(read_cmdline "$pid")"
   done
+}
+
+discover_docker() {
+  local ids id name image cmd envs user
+  ids="$(docker ps -q --no-trunc 2>/dev/null)"
+  [[ -n "$ids" ]] || return 0
+  # \x1f is a safe field separator (never appears in names/images/args).
+  # shellcheck disable=SC2086
+  docker inspect --format '{{.Id}}{{"\x1f"}}{{.Name}}{{"\x1f"}}{{.Config.Image}}{{"\x1f"}}{{join .Config.Entrypoint " "}} {{join .Config.Cmd " "}}{{"\x1f"}}{{range .Config.Env}}{{index (split . "=") 0}} {{end}}{{"\x1f"}}{{.Config.User}}' $ids \
+    >"$TMPDIR_AD/docker.tsv" 2>/dev/null
+  while IFS=$'\037' read -r id name image cmd envs user; do
+    name="${name#/}"
+    case "$name" in k8s_*) continue ;; esac   # Kubernetes-managed: covered by the cluster scope
+    classify_text "$image" "$cmd" "$envs" "" || continue
+    add_record docker "$name" "$id" "-" "${user:-root}" "$image $cmd"
+  done < "$TMPDIR_AD/docker.tsv"
+}
+
+# Instrumentation CRs (OpenTelemetry Operator), "namespace=name" lines.
+INSTR_CRS=""
+load_instrumentation_crs() {
+  INSTR_CRS="$("$K" ${KCTX[@]+"${KCTX[@]}"} get instrumentations.opentelemetry.io -A --request-timeout=8s \
+      -o go-template='{{range .items}}{{.metadata.namespace}}={{.metadata.name}}{{"\n"}}{{end}}' 2>/dev/null || true)"
+}
+# instrumentation_for <namespace> -> name of the first Instrumentation there (empty if none)
+instrumentation_for() { printf '%s\n' "$INSTR_CRS" | sed -n "s/^$1=//p" | head -1; }
+
+discover_k8s() {
+  local scope="$K_FLAVOR" kinds="deployments,statefulsets,daemonsets" nsarg=(-A) sep='{{"\x1f"}}' tpl
+  [[ "$scope" == "openshift" ]] && kinds+=",deploymentconfigs"
+  [[ -n "$NAMESPACE" ]] && nsarg=(-n "$NAMESPACE")
+  load_instrumentation_crs
+  tpl='{{range .items}}{{$k:=.kind}}{{$ns:=.metadata.namespace}}{{$n:=.metadata.name}}{{$a:=.spec.template.metadata.annotations}}{{range .spec.template.spec.containers}}{{$k}}SEP{{$ns}}SEP{{$n}}SEP{{.name}}SEP{{.image}}SEP{{range .command}}{{.}} {{end}}{{range .args}}{{.}} {{end}}SEP{{range .env}}{{.name}} {{end}}SEP{{range $key,$v := $a}}{{$key}} {{end}}{{"\n"}}{{end}}{{end}}'
+  tpl="${tpl//SEP/$sep}"
+  "$K" ${KCTX[@]+"${KCTX[@]}"} get "$kinds" "${nsarg[@]}" --request-timeout=30s -o go-template="$tpl" 2>/dev/null > "$TMPDIR_AD/k8s.tsv" \
+    || warn "Could not list workloads (RBAC? try --namespace)."
+  local kind ns name cname image cmd envs ann
+  while IFS=$'\037' read -r kind ns name cname image cmd envs ann; do
+    [[ -n "$kind" ]] || continue
+    if [[ -z "$NAMESPACE" ]]; then case "$ns" in kube-*|openshift|openshift-*) continue ;; esac; fi
+    classify_text "$image" "$cmd" "$envs" "$ann" || continue
+    add_record "$scope" "$ns/$name/$cname" "$kind|$ns|$name|$cname" "-" "-" "$image $cmd"
+  done < "$TMPDIR_AD/k8s.tsv"
 }
 
 # ---------------------------------------------------------------- reports ----
@@ -342,46 +557,69 @@ state_label() {
   esac
 }
 
+# Extra, scope-specific methods (containers / clusters).
+scope_methods() { # scope tech
+  case "$1:$2" in
+    docker:java)
+      echo "APM|Elastic APM Java agent - attach CLI via docker exec|no|docker cp the attacher into the container and run it (automated by --inject; needs java in the image)" ;;
+    docker:*)
+      echo "Integration|Elastic Agent: Docker (logs + metrics)|no|collect this container's logs and metrics from the host" ;;
+    kubernetes:*|openshift:*)
+      case "$2" in
+        java|nodejs|python|dotnet|go)
+          echo "APM|OpenTelemetry Operator / EDOT auto-instrumentation|yes (rollout)|annotate the pod template: instrumentation.opentelemetry.io/inject-$2=true; needs the operator + an Instrumentation resource (automated by --inject when one exists in the namespace)" ;;
+      esac
+      echo "Integration|Elastic Agent on Kubernetes (DaemonSet)|no|pod logs + metrics, with kubernetes metadata enrichment" ;;
+  esac
+}
+
 report_text() {
-  local i n=${#R_PID[@]} t seen=" "
+  local i n=${#R_PID[@]} key seen=" " j
   section "Host"
   info "Hostname : $(hostname 2>/dev/null)"
   info "OS       : $(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-Linux}" || uname -sr)  ($(uname -m))"
   info "Run as   : $(id -un) (uid $(id -u))$([[ $(id -u) -ne 0 ]] && echo " - non-root: library/env checks are limited to your own processes")"
+  info "Scopes   : ${SELECTED}  (available: $(IFS=,; echo "${AVAIL[*]}"))"
 
-  section "Discovered processes ($n)"
+  section "Discovered ($n)"
   if (( n == 0 )); then info "Nothing instrumentable found."; return; fi
-  printf '  %-8s %-12s %-14s %-26s %-20s %s\n' PID USER TECH DETAIL STATE INJECTABLE
+  printf '  %-11s %-34s %-10s %-14s %-24s %-20s %s\n' SCOPE "PID / NAME" USER TECH DETAIL STATE INJECTABLE
   for ((i=0; i<n; i++)); do
-    printf '  %-8s %-12s %-14s %-26s %-20s %s\n' \
-      "${R_PID[i]}" "$(truncate_str "${R_USER[i]}" 12)" "${R_TECH[i]}" "$(truncate_str "${R_DETAIL[i]}" 26)" \
-      "$(state_label "${R_STATE[i]}")" "${R_INJ[i]}"
+    printf '  %-11s %-34s %-10s %-14s %-24s %-20s %s\n' \
+      "${R_SCOPE[i]}" "$(truncate_str "${R_REF[i]}" 34)" "$(truncate_str "${R_USER[i]}" 10)" "${R_TECH[i]}" \
+      "$(truncate_str "${R_DETAIL[i]}" 24)" "$(state_label "${R_STATE[i]}")" "${R_INJ[i]}"
   done
 
   section "Instrumentation methods per technology"
   for ((i=0; i<n; i++)); do
-    t="${R_TECH[i]}"
-    [[ "$seen" == *" $t "* ]] && continue
-    seen+="$t "
-    local pids="" j
-    for ((j=0; j<n; j++)); do [[ "${R_TECH[j]}" == "$t" ]] && pids+="${pids:+, }${R_PID[j]}"; done
-    printf '\n  %s  (PIDs: %s)\n' "$t" "$pids"
-    methods_for "$t" | while IFS='|' read -r cat name restart how; do
+    key="${R_SCOPE[i]}:${R_TECH[i]}"
+    [[ "$seen" == *" $key "* ]] && continue
+    seen+="$key "
+    local refs=""
+    for ((j=0; j<n; j++)); do [[ "${R_SCOPE[j]}:${R_TECH[j]}" == "$key" ]] && refs+="${refs:+, }${R_REF[j]}"; done
+    printf '\n  %s / %s  (%s)\n' "${R_SCOPE[i]}" "${R_TECH[i]}" "$(truncate_str "$refs" 90)"
+    { scope_methods "${R_SCOPE[i]}" "${R_TECH[i]}"
+      case "${R_SCOPE[i]}" in
+        host) methods_for "${R_TECH[i]}" ;;
+        *)    methods_for "${R_TECH[i]}" | grep -v '^APM|Elastic APM Java agent - runtime attach' ;;
+      esac
+    } | while IFS='|' read -r cat name restart how; do
       printf '    [%s] %s\n        restart: %s | %s\n' "$cat" "$name" "$restart" "$how"
     done
   done
-  printf '\n  Universal Profiling (eBPF, zero instrumentation) also applies to every native/JVM/Python/Node process on this host.\n'
+  printf '\n  Universal Profiling (eBPF, zero instrumentation) also applies to every native/JVM/Python/Node process on Linux hosts.\n'
   printf '  Docs: https://www.elastic.co/docs/reference/opentelemetry  |  https://www.elastic.co/docs/reference/apm-agents\n'
 }
 
 report_json() {
-  local i n=${#R_PID[@]} first=true line
-  printf '{"host":"%s","processes":[' "$(json_escape "$(hostname 2>/dev/null)")"
+  local i n=${#R_PID[@]} first=true
+  printf '{"host":"%s","scopes":"%s","processes":[' "$(json_escape "$(hostname 2>/dev/null)")" "$SELECTED"
   for ((i=0; i<n; i++)); do
     $first || printf ','
     first=false
-    printf '\n {"pid":%s,"user":"%s","technology":"%s","detail":"%s","kind":"%s","state":"%s","injectable":%s,"command":"%s","methods":[' \
-      "${R_PID[i]}" "$(json_escape "${R_USER[i]}")" "${R_TECH[i]}" "$(json_escape "${R_DETAIL[i]}")" \
+    printf '\n {"scope":"%s","ref":"%s","pid":%s,"user":"%s","technology":"%s","detail":"%s","kind":"%s","state":"%s","injectable":%s,"command":"%s","methods":[' \
+      "${R_SCOPE[i]}" "$(json_escape "${R_REF[i]}")" "$([[ "${R_PID[i]}" == "-" ]] && echo null || echo "${R_PID[i]}")" \
+      "$(json_escape "${R_USER[i]}")" "${R_TECH[i]}" "$(json_escape "${R_DETAIL[i]}")" \
       "${R_KIND[i]}" "${R_STATE[i]}" "$([[ "${R_INJ[i]}" == yes ]] && echo true || echo false)" "$(json_escape "${R_CMD[i]}")"
     local mfirst=true
     while IFS='|' read -r cat name restart how; do
@@ -389,7 +627,7 @@ report_json() {
       mfirst=false
       printf '{"category":"%s","method":"%s","restart":"%s","how":"%s"}' \
         "$(json_escape "$cat")" "$(json_escape "$name")" "$(json_escape "$restart")" "$(json_escape "$how")"
-    done < <(methods_for "${R_TECH[i]}")
+    done < <(scope_methods "${R_SCOPE[i]}" "${R_TECH[i]}"; methods_for "${R_TECH[i]}")
     printf ']}'
   done
   printf '\n]}\n'
@@ -432,8 +670,8 @@ prepare_attacher() {
     # Verify against the checksum Maven Central publishes.
     local want got
     want="$(curl -fsSL "$base/$ver/apm-agent-attach-cli-$ver.jar.sha1" 2>/dev/null | awk '{print $1}')"
-    got="$(sha1sum "$ATTACH_JAR" 2>/dev/null | awk '{print $1}')"
-    if [[ -n "$want" && "$want" != "$got" ]]; then rm -f "$ATTACH_JAR"; warn "Checksum mismatch for the attacher; aborting."; return 1; fi
+    got="$( (sha1sum "$ATTACH_JAR" 2>/dev/null || shasum -a 1 "$ATTACH_JAR" 2>/dev/null) | awk '{print $1}')"
+    if [[ -n "$want" && -n "$got" && "$want" != "$got" ]]; then rm -f "$ATTACH_JAR"; warn "Checksum mismatch for the attacher; aborting."; return 1; fi
   fi
   chmod 644 "$ATTACH_JAR"
 }
@@ -468,22 +706,86 @@ inject_java() { # inject_java <index>
   fi
 }
 
+# --- docker: copy the attacher into the container and run it there ----------
+inject_docker() { # inject_docker <index>
+  local i="$1" name="${R_REF[$1]}" cid="${R_META[$1]}" uid
+  docker exec "$cid" sh -c 'command -v java' >/dev/null 2>&1 \
+    || { warn "$name: no 'java' on the container PATH; cannot run the attacher inside it."; return 1; }
+  docker cp "$ATTACH_JAR" "$cid:/tmp/apm-agent-attach-cli.jar" >/dev/null || { warn "$name: docker cp failed."; return 1; }
+
+  local args=(--include-all --config "server_url=$APM_URL")
+  [[ -n "$APM_ENV" ]] && args+=(--config "environment=$APM_ENV")
+  if [[ -n "$APM_API_KEY$APM_SECRET" ]]; then
+    local conf="$STATE_DIR/elastic-apm-$name.properties"
+    ( umask 077
+      { [[ -n "$APM_API_KEY" ]] && echo "api_key=$APM_API_KEY"; [[ -n "$APM_SECRET" ]] && echo "secret_token=$APM_SECRET"; } >"$conf" )
+    docker cp "$conf" "$cid:/tmp/elastic-apm.properties" >/dev/null && rm -f "$conf"
+    # Make the file readable only by the user the app runs as (PID 1's owner).
+    uid="$(docker exec "$cid" sh -c 'stat -c %u /proc/1' 2>/dev/null || echo 0)"
+    docker exec -u 0 "$cid" sh -c "chown $uid /tmp/elastic-apm.properties && chmod 600 /tmp/elastic-apm.properties" >/dev/null 2>&1 \
+      || docker exec -u 0 "$cid" chmod 644 /tmp/elastic-apm.properties >/dev/null 2>&1
+    args+=(--config "config_file=/tmp/elastic-apm.properties")
+  fi
+  info "Attaching inside container $name"
+  if docker exec "$cid" java -jar /tmp/apm-agent-attach-cli.jar "${args[@]}" >&2; then
+    info "$name: attach command completed (lost when the container restarts)."
+  else
+    warn "$name: attach failed (JRE without jdk.attach, or a non-root user without access to the JVM?)."; return 1
+  fi
+}
+
+# --- kubernetes / openshift: annotate the workload for the OTel Operator ----
+inject_k8s() { # inject_k8s <index>
+  local i="$1" kind ns name cname instr key res
+  IFS='|' read -r kind ns name cname <<<"${R_META[$1]}"
+  instr="$(instrumentation_for "$ns")"
+  [[ -n "$instr" ]] || { warn "$ns/$name: no Instrumentation resource in the namespace."; return 1; }
+  case "${R_TECH[$1]}" in
+    java) key="inject-java" ;; nodejs) key="inject-nodejs" ;; python) key="inject-python" ;; dotnet) key="inject-dotnet" ;;
+    *) warn "$ns/$name: ${R_TECH[$1]} is not auto-injectable."; return 1 ;;
+  esac
+  res="$(printf '%s' "$kind" | tr 'A-Z' 'a-z')"
+  info "Annotating $res/$name in $ns (Instrumentation: $instr) - this triggers a rolling restart"
+  "$K" ${KCTX[@]+"${KCTX[@]}"} -n "$ns" patch "$res" "$name" --type merge -p \
+    "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"instrumentation.opentelemetry.io/$key\":\"$instr\",\"instrumentation.opentelemetry.io/container-names\":\"$cname\"}}}}}" >&2 \
+    || { warn "$ns/$name: patch failed (RBAC?)."; return 1; }
+  info "$ns/$name: annotated. Undo with: $K -n $ns annotate $res $name-  (patch removal: set the annotations to null)"
+}
+
 run_injection() {
-  local i n=${#R_PID[@]} todo=0 ok=0 fail=0
-  section "Injection (Elastic APM Java agent -> $APM_URL)"
-  for ((i=0; i<n; i++)); do [[ "${R_INJ[i]}" == yes ]] && todo=$((todo+1)); done
-  if (( todo == 0 )); then info "No injectable (uninstrumented) JVMs found."; return; fi
-  prepare_attacher || return 1
+  local i n=${#R_PID[@]} todo=0 ok=0 fail=0 need_jar=false
+  section "Injection"
   for ((i=0; i<n; i++)); do
     [[ "${R_INJ[i]}" == yes ]] || continue
-    confirm "Attach to PID ${R_PID[i]} [${R_DETAIL[i]}] ${R_CMD[i]:0:70}?" || { info "Skipped PID ${R_PID[i]}."; continue; }
-    if inject_java "$i"; then ok=$((ok+1)); else fail=$((fail+1)); fi
+    todo=$((todo+1))
+    case "${R_SCOPE[i]}" in host|docker) need_jar=true ;; esac
   done
-  info "Done: $ok attached, $fail failed. Check Kibana > Observability > APM > Services."
+  if (( todo == 0 )); then info "Nothing injectable (JVMs on host/docker; Java/Node/Python/.NET workloads in a namespace with an Instrumentation resource)."; return; fi
+  if $need_jar; then
+    [[ -n "$APM_URL" ]] || { warn "Host/docker injection needs --apm-server-url; skipping those."; need_jar=skip; }
+    [[ "$need_jar" == true ]] && { prepare_attacher || need_jar=skip; }
+  fi
+  for ((i=0; i<n; i++)); do
+    [[ "${R_INJ[i]}" == yes ]] || continue
+    case "${R_SCOPE[i]}" in host|docker) [[ "$need_jar" == true ]] || continue ;; esac
+    confirm "Inject into ${R_SCOPE[i]} ${R_REF[i]} [${R_DETAIL[i]}]?" || { info "Skipped ${R_REF[i]}."; continue; }
+    case "${R_SCOPE[i]}" in
+      host)   inject_java "$i" ;;
+      docker) inject_docker "$i" ;;
+      *)      inject_k8s "$i" ;;
+    esac && ok=$((ok+1)) || fail=$((fail+1))
+  done
+  info "Done: $ok succeeded, $fail failed. Check Kibana > Observability > APM > Services."
 }
 
 # ------------------------------------------------------------------- main ----
-discover
+TMPDIR_AD="$(mktemp -d)"; trap 'rm -rf "$TMPDIR_AD"' EXIT
+SELECTED=""
+detect_targets
+choose_targets
+in_list "$SELECTED" host && discover_host
+in_list "$SELECTED" docker && discover_docker
+{ in_list "$SELECTED" kubernetes || in_list "$SELECTED" openshift; } && discover_k8s
 if $JSON; then report_json; else report_text; fi
 $INJECT && run_injection
 exit 0
