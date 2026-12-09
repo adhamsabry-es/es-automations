@@ -57,7 +57,7 @@ Discovery (default, read-only):
                            (comma separated). Default: ask when more than one is
                            available and a terminal is attached, otherwise host.
   --context <name>         kubectl/oc context to use
-  --namespace <ns>         Only this namespace (default: all non-system namespaces)
+  --namespace <ns[,ns]>    Only these namespaces (default: ask, or all non-system namespaces)
   --show-instrumented      Include processes that are already instrumented (default when not asked)
   --hide-instrumented      Leave out already-instrumented processes
   --json                   Print the report as JSON instead of text
@@ -118,11 +118,12 @@ OUT=1; $JSON && OUT=2
 section() { printf '\n==== %s ====\n' "$1" >&"$OUT"; }
 info()    { printf '  %s\n' "$1" >&"$OUT"; }
 warn()    { printf '  ! %s\n' "$1" >&2; }
+have_tty() { ! $ASSUME_YES && { : </dev/tty; } 2>/dev/null; }
 
 # Strip NULs, join args with spaces.
 read_cmdline() {
   if $IS_DARWIN; then ps -ww -o command= -p "$1" 2>/dev/null | sed 's/ *$//'
-  else tr '\0' ' ' <"$PROC_ROOT/$1/cmdline" 2>/dev/null | sed 's/ *$//'; fi
+  else { tr '\0' ' ' <"$PROC_ROOT/$1/cmdline"; } 2>/dev/null | sed 's/ *$//'; fi
 }
 
 # Path of the process' executable (empty when not inspectable).
@@ -353,7 +354,7 @@ classify() {
         env_hit="$(ps -ww -E -o command= -p "$pid" 2>/dev/null \
                    | grep -aoE ' (ELASTIC_APM_[A-Z_]*|OTEL_EXPORTER_[A-Z_]*|OTEL_SERVICE_NAME|CORECLR_PROFILER|DOTNET_STARTUP_HOOKS)=' | head -1 || true)"
       else
-        env_hit="$(tr '\0' '\n' <"$PROC_ROOT/$pid/environ" 2>/dev/null \
+        env_hit="$({ tr '\0' '\n' <"$PROC_ROOT/$pid/environ"; } 2>/dev/null \
                    | grep -aE '^(ELASTIC_APM_|OTEL_EXPORTER_|OTEL_SERVICE_NAME|CORECLR_PROFILER=|DOTNET_STARTUP_HOOKS=)' | head -1 || true)"
       fi
       [[ -n "$env_hit" ]] && STATE="instrumented"
@@ -560,50 +561,129 @@ discover_docker() {
 # Instrumentation CRs (OpenTelemetry Operator), "namespace=name" lines.
 INSTR_CRS=""
 load_instrumentation_crs() {
-  INSTR_CRS="$("$K" ${KCTX[@]+"${KCTX[@]}"} get instrumentations.opentelemetry.io -A --request-timeout=8s \
-      -o go-template='{{range .items}}{{.metadata.namespace}}={{.metadata.name}}{{"\n"}}{{end}}' 2>/dev/null || true)"
+  local tpl='{{range .items}}{{.metadata.namespace}}={{.metadata.name}}{{"\n"}}{{end}}' ns
+  INSTR_CRS=""
+  if (( ${#K_NS[@]} == 0 )); then
+    INSTR_CRS="$("$K" ${KCTX[@]+"${KCTX[@]}"} get instrumentations.opentelemetry.io -A --request-timeout=8s -o go-template="$tpl" 2>/dev/null || true)"
+  else
+    for ns in "${K_NS[@]}"; do
+      INSTR_CRS+="$("$K" ${KCTX[@]+"${KCTX[@]}"} -n "$ns" get instrumentations.opentelemetry.io --request-timeout=8s -o go-template="$tpl" 2>/dev/null || true)"$'\n'
+    done
+  fi
 }
 # instrumentation_for <namespace> -> name of the first Instrumentation there (empty if none)
 instrumentation_for() { printf '%s\n' "$INSTR_CRS" | sed -n "s/^$1=//p" | head -1; }
 
+# Namespaces to scan. Empty K_NS means "all namespaces" (one cluster-wide call).
+K_NS=()
+K_CUR_NS=""
+
+k8s_list_namespaces() { # accessible namespaces/projects, one per line (empty if not permitted)
+  local out=""
+  if [[ "$K_FLAVOR" == "openshift" ]]; then   # regular users can usually list their projects
+    out="$("$K" ${KCTX[@]+"${KCTX[@]}"} get projects -o name --request-timeout=8s 2>/dev/null || true)"
+  fi
+  [[ -n "$out" ]] || out="$("$K" ${KCTX[@]+"${KCTX[@]}"} get namespaces -o name --request-timeout=8s 2>/dev/null || true)"
+  printf '%s\n' "$out" | sed 's:^[^/]*/::' | grep . | sort
+}
+
+choose_namespaces() {
+  local can_all=false listing="" shown="" reply tok n i
+  if [[ -n "$NAMESPACE" ]]; then K_NS=(${NAMESPACE//,/ }); return; fi
+
+  [[ "$("$K" ${KCTX[@]+"${KCTX[@]}"} auth can-i list deployments --all-namespaces --request-timeout=8s 2>/dev/null)" == yes* ]] && can_all=true
+  K_CUR_NS="$("$K" ${KCTX[@]+"${KCTX[@]}"} config view --minify -o jsonpath='{..namespace}' 2>/dev/null || true)"
+  K_CUR_NS="${K_CUR_NS:-default}"
+  listing="$(k8s_list_namespaces)"
+  shown="$(printf '%s\n' "$listing" | grep -vE '^(kube-.*|openshift|openshift-.*)$' || true)"
+
+  if ! have_tty; then
+    if $can_all; then K_NS=()
+    else K_NS=("$K_CUR_NS"); info "No cluster-wide access; scanning namespace '$K_CUR_NS' only (use --namespace to change)."; fi
+    return
+  fi
+
+  local default_label="all"; $can_all || default_label="$K_CUR_NS"
+  {
+    printf '\nKubernetes/OpenShift namespaces (%s):\n' "$K_FLAVOR"
+    if [[ -n "$listing" ]]; then
+      i=0; while IFS= read -r n; do i=$((i+1)); printf '  %3d) %s\n' "$i" "$n"; done <<<"$shown"
+      printf '  (system namespaces are hidden from this list; type their names to include them)\n'
+      $can_all && printf '    a) all namespaces (cluster-wide, system namespaces skipped)\n' \
+               || printf '    a) all namespaces you can access (cluster-wide listing is not permitted)\n'
+    else
+      printf '  Your account cannot list namespaces here. Current context namespace: %s\n' "$K_CUR_NS"
+      $can_all || printf '  (cluster-wide listing is not permitted, so type the namespace(s) you have access to)\n'
+    fi
+  } >&2
+  read -r -p "Which namespaces? Numbers/names, comma separated [$default_label]: " reply </dev/tty >&2 || true
+  reply="${reply:-$default_label}"
+
+  K_NS=()
+  local want_all=false
+  for tok in ${reply//,/ }; do
+    if [[ "$tok" == "a" || "$tok" == "all" ]]; then want_all=true; continue; fi
+    if [[ "$tok" =~ ^[0-9]+$ && -n "$shown" ]]; then
+      n="$(printf '%s\n' "$shown" | sed -n "${tok}p")"
+      [[ -n "$n" ]] && K_NS+=("$n") || warn "No namespace number $tok; ignored."
+    else
+      K_NS+=("$tok")
+    fi
+  done
+  if $want_all; then
+    if $can_all; then K_NS=()
+    elif [[ -n "$shown" ]]; then K_NS=(); while IFS= read -r n; do K_NS+=("$n"); done <<<"$shown"
+    else K_NS=("$K_CUR_NS"); fi
+  fi
+  (( ${#K_NS[@]} > 0 )) || $can_all || K_NS=("$K_CUR_NS")
+}
+
 discover_k8s() {
-  local scope="$K_FLAVOR" kinds="deployments,statefulsets,daemonsets" nsarg=(-A) sep='{{"\x1f"}}' tpl
+  local scope="$K_FLAVOR" kinds="deployments,statefulsets,daemonsets" sep='{{"\x1f"}}' tpl ns
   [[ "$scope" == "openshift" ]] && kinds+=",deploymentconfigs"
-  [[ -n "$NAMESPACE" ]] && nsarg=(-n "$NAMESPACE")
   load_instrumentation_crs
   tpl='{{range .items}}{{$k:=.kind}}{{$ns:=.metadata.namespace}}{{$n:=.metadata.name}}{{$a:=.spec.template.metadata.annotations}}{{range .spec.template.spec.containers}}{{$k}}SEP{{$ns}}SEP{{$n}}SEP{{.name}}SEP{{.image}}SEP{{range .command}}{{.}} {{end}}{{range .args}}{{.}} {{end}}SEP{{range .env}}{{.name}} {{end}}SEP{{range $key,$v := $a}}{{$key}} {{end}}{{"\n"}}{{end}}{{end}}'
   tpl="${tpl//SEP/$sep}"
-  "$K" ${KCTX[@]+"${KCTX[@]}"} get "$kinds" "${nsarg[@]}" --request-timeout=30s -o go-template="$tpl" 2>/dev/null > "$TMPDIR_AD/k8s.tsv" \
-    || warn "Could not list workloads (RBAC? try --namespace)."
-  local kind ns name cname image cmd envs ann
-  while IFS=$'\037' read -r kind ns name cname image cmd envs ann; do
+  : > "$TMPDIR_AD/k8s.tsv"
+  if (( ${#K_NS[@]} == 0 )); then
+    "$K" ${KCTX[@]+"${KCTX[@]}"} get "$kinds" -A --request-timeout=30s -o go-template="$tpl" 2>/dev/null >> "$TMPDIR_AD/k8s.tsv" \
+      || warn "Cluster-wide listing failed or is only partly permitted (RBAC); pick namespaces with --namespace."
+  else
+    for ns in "${K_NS[@]}"; do
+      "$K" ${KCTX[@]+"${KCTX[@]}"} -n "$ns" get "$kinds" --request-timeout=30s -o go-template="$tpl" 2>/dev/null >> "$TMPDIR_AD/k8s.tsv" \
+        || warn "Namespace '$ns': not found or not permitted (or only partly); skipped what could not be read."
+    done
+  fi
+  local kind wns name cname image cmd envs ann
+  while IFS=$'\037' read -r kind wns name cname image cmd envs ann; do
     [[ -n "$kind" ]] || continue
-    if [[ -z "$NAMESPACE" ]]; then case "$ns" in kube-*|openshift|openshift-*) continue ;; esac; fi
+    if (( ${#K_NS[@]} == 0 )); then case "$wns" in kube-*|openshift|openshift-*) continue ;; esac; fi
     classify_text "$image" "$cmd" "$envs" "$ann" || continue
-    add_record "$scope" "$ns/$name/$cname" "$kind|$ns|$name|$cname" "-" "-" "$image $cmd"
+    add_record "$scope" "$wns/$name/$cname" "$kind|$wns|$name|$cname" "-" "-" "$image $cmd"
   done < "$TMPDIR_AD/k8s.tsv"
 }
 
-# Drops already-instrumented records. Asks first when some were found, unless
-# --show-instrumented / --hide-instrumented was given or there is no terminal.
-HIDDEN_INSTR=0
-choose_instrumented() {
-  local i n=${#R_PID[@]} count=0 reply=""
-  for ((i=0; i<n; i++)); do [[ "${R_STATE[i]}" == "instrumented" ]] && count=$((count+1)); done
-  (( count > 0 )) || return 0
-  if [[ -z "$SHOW_INSTR" ]]; then
-    if ! $ASSUME_YES && { : </dev/tty; } 2>/dev/null; then
-      read -r -p "$count already-instrumented process(es) found. Show them in the report? [Y/n]: " reply </dev/tty >&2 || true
-      [[ "$reply" =~ ^[Nn] ]] && SHOW_INSTR=false || SHOW_INSTR=true
-    else
-      SHOW_INSTR=true
-    fi
+# Ask up-front (with the other questions) whether already-instrumented
+# processes should appear. --show-instrumented / --hide-instrumented skip it;
+# without a terminal they are shown.
+ask_instrumented() {
+  [[ -z "$SHOW_INSTR" ]] || return 0
+  if have_tty; then
+    local reply=""
+    read -r -p "Include processes that are already instrumented in the report? [Y/n]: " reply </dev/tty >&2 || true
+    [[ "$reply" =~ ^[Nn] ]] && SHOW_INSTR=false || SHOW_INSTR=true
+  else
+    SHOW_INSTR=true
   fi
-  [[ "$SHOW_INSTR" == "false" ]] || return 0
+}
 
+HIDDEN_INSTR=0
+filter_instrumented() {
+  [[ "$SHOW_INSTR" == "false" ]] || return 0
+  local i n=${#R_PID[@]} count=0
   local N_SCOPE=() N_REF=() N_META=() N_PID=() N_USER=() N_TECH=() N_DETAIL=() N_KIND=() N_STATE=() N_INJ=() N_CMD=()
   for ((i=0; i<n; i++)); do
-    [[ "${R_STATE[i]}" == "instrumented" ]] && continue
+    if [[ "${R_STATE[i]}" == "instrumented" ]]; then count=$((count+1)); continue; fi
     N_SCOPE+=("${R_SCOPE[i]}"); N_REF+=("${R_REF[i]}"); N_META+=("${R_META[i]}"); N_PID+=("${R_PID[i]}"); N_USER+=("${R_USER[i]}")
     N_TECH+=("${R_TECH[i]}"); N_DETAIL+=("${R_DETAIL[i]}"); N_KIND+=("${R_KIND[i]}"); N_STATE+=("${R_STATE[i]}")
     N_INJ+=("${R_INJ[i]}"); N_CMD+=("${R_CMD[i]}")
@@ -648,6 +728,7 @@ report_text() {
   if $IS_DARWIN; then info "OS       : macOS $(sw_vers -productVersion 2>/dev/null)  ($(uname -m))"
   else info "OS       : $(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-Linux}" || uname -sr)  ($(uname -m))"; fi
   info "Run as   : $(id -un) (uid $(id -u))$([[ $(id -u) -ne 0 ]] && echo " - non-root: library/env checks are limited to your own processes")"
+  $K8S_SELECTED && info "Namespaces: $( (( ${#K_NS[@]} == 0 )) && echo 'all (non-system)' || echo "${K_NS[*]}" )"
   info "Scopes   : ${SELECTED}  (available: $(IFS=,; echo "${AVAIL[*]}"))"
 
   section "Discovered ($n)"
@@ -853,10 +934,14 @@ TMPDIR_AD="$(mktemp -d)"; trap 'rm -rf "$TMPDIR_AD"' EXIT
 SELECTED=""
 detect_targets
 choose_targets
+K8S_SELECTED=false
+{ in_list "$SELECTED" kubernetes || in_list "$SELECTED" openshift; } && K8S_SELECTED=true
+$K8S_SELECTED && choose_namespaces
+ask_instrumented
 in_list "$SELECTED" host && discover_host
 in_list "$SELECTED" docker && discover_docker
-{ in_list "$SELECTED" kubernetes || in_list "$SELECTED" openshift; } && discover_k8s
-choose_instrumented
+$K8S_SELECTED && discover_k8s
+filter_instrumented
 if $JSON; then report_json; else report_text; fi
 $INJECT && run_injection
 exit 0

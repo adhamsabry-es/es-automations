@@ -172,20 +172,21 @@ curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/hea
 
 ### Already-instrumented processes
 
-Processes that already run an Elastic/OTel agent are reported as "already instrumented". If any are found and you are at a terminal, you are asked whether to show them; use `--show-instrumented` / `--hide-instrumented` (`-ShowInstrumented` / `-HideInstrumented` on Windows) to skip the question. Without a terminal they are shown.
+Processes that already run an Elastic/OTel agent are reported as "already instrumented". At a terminal you are asked up-front whether to include them (together with the scope and namespace questions); use `--show-instrumented` / `--hide-instrumented` (`-ShowInstrumented` / `-HideInstrumented` on Windows) to skip the question. Without a terminal they are shown.
 
 ### Where discovery runs: host, Docker, Kubernetes, OpenShift
 
 Besides the host, the scripts detect a working `docker` client and a reachable Kubernetes or OpenShift cluster (`kubectl` / `oc`). If more than one place is available and you are at a terminal, you are asked where to run discovery (host, docker, kubernetes, openshift, or all). Without a terminal it defaults to the host and tells you what else was found.
 
 ```bash
-./auto-discovery/linux.sh --target docker,kubernetes --context my-cluster --namespace shop
+./auto-discovery/linux.sh --target docker,kubernetes --context my-cluster --namespace shop,payments
 ```
 
 ```powershell
-.\auto-discovery\windows.ps1 -Target docker,kubernetes -Context my-cluster -Namespace shop
+.\auto-discovery\windows.ps1 -Target docker,kubernetes -Context my-cluster -Namespace shop,payments
 ```
 
+- **Namespaces** (kubernetes/openshift): after you pick the scope you are asked which namespaces to scan. The script lists the namespaces you can see (on OpenShift it tries projects first, which regular users can usually list) and you choose by number or name, or `a` for all. If your account cannot list namespaces, or cluster-wide listing is not permitted, it says so and asks you to type the namespace(s) you have access to (default: your current context's namespace). Skip the question with `--namespace a,b` (`-Namespace a,b`). Without a terminal it scans everything when you have cluster-wide access, otherwise only your current namespace. Namespaces you cannot read are reported and skipped.
 - **Docker** classifies each running container from its image, entrypoint/command and env var names (no `exec` into containers). `k8s_*` containers are skipped; they belong to the cluster scope.
 - **Kubernetes / OpenShift** reads Deployments, StatefulSets, DaemonSets (and DeploymentConfigs on OpenShift) per container, skipping `kube-*` / `openshift*` namespaces unless you pass a namespace. It also flags workloads already annotated for the OpenTelemetry Operator or the Elastic APM attacher.
 - All of this is read-only (`get` / `inspect` / `ps`).

@@ -35,7 +35,7 @@ param(
   [switch]$HideInstrumented,   # leave them out
   [ValidateSet('host', 'docker', 'kubernetes', 'openshift', 'all')][string[]]$Target,
   [string]$Context,
-  [string]$Namespace,
+  [string[]]$Namespace,        # comma separated; default: ask (kubernetes/openshift)
   [int[]]$ProcessId,
   [switch]$Inject,
   [string]$ApmServerUrl,
@@ -384,10 +384,13 @@ function Get-TextClassification([string]$Image, [string]$Cmd, [string[]]$EnvName
 $script:InstrCRs = @{}   # namespace -> first Instrumentation name
 function Load-InstrumentationCRs {
   $script:InstrCRs = @{}
-  $raw = & $script:K @($script:KArgs) get instrumentations.opentelemetry.io -A --request-timeout=8s -o json 2>$null
-  if ($LASTEXITCODE -ne 0 -or -not $raw) { return }
-  foreach ($i in (($raw -join "`n") | ConvertFrom-Json).items) {
-    if (-not $script:InstrCRs.ContainsKey($i.metadata.namespace)) { $script:InstrCRs[$i.metadata.namespace] = $i.metadata.name }
+  $scopes = if ($script:KNs.Count -eq 0) { @(, @('-A')) } else { @($script:KNs | ForEach-Object { , @('-n', $_) }) }
+  foreach ($sc in $scopes) {
+    $raw = & $script:K @($script:KArgs) get instrumentations.opentelemetry.io @sc --request-timeout=8s -o json 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $raw) { continue }
+    foreach ($i in (($raw -join "`n") | ConvertFrom-Json).items) {
+      if (-not $script:InstrCRs.ContainsKey($i.metadata.namespace)) { $script:InstrCRs[$i.metadata.namespace] = $i.metadata.name }
+    }
   }
 }
 
@@ -422,22 +425,77 @@ function Find-DockerContainers {
   }
 }
 
+# Namespaces to scan. Empty = all namespaces (one cluster-wide call).
+$script:KNs = @()
+
+function Get-K8sNamespaces {   # accessible namespaces/projects (empty when not permitted)
+  $names = @()
+  if ($script:KFlavor -eq 'openshift') { $names = @(& $script:K @($script:KArgs) get projects -o name --request-timeout=8s 2>$null) }   # users can usually list their projects
+  if (-not $names) { $names = @(& $script:K @($script:KArgs) get namespaces -o name --request-timeout=8s 2>$null) }
+  @($names | Where-Object { $_ } | ForEach-Object { $_ -replace '^[^/]*/', '' } | Sort-Object)
+}
+
+function Select-Namespaces {
+  if ($Namespace) { $script:KNs = @($Namespace | ForEach-Object { $_ -split ',' } | Where-Object { $_ }); return }
+  $canAll = ((& $script:K @($script:KArgs) auth can-i list deployments --all-namespaces --request-timeout=8s 2>$null) -join '') -match '^yes'
+  $cur = (& $script:K @($script:KArgs) config view --minify -o 'jsonpath={..namespace}' 2>$null)
+  if (-not $cur) { $cur = 'default' }
+  $listing = @(Get-K8sNamespaces)
+  $shown = @($listing | Where-Object { $_ -notmatch '^(kube-.*|openshift|openshift-.*)$' })
+
+  if ($Yes -or -not [Environment]::UserInteractive -or [Console]::IsInputRedirected) {
+    if ($canAll) { $script:KNs = @() }
+    else { $script:KNs = @($cur); Say "  No cluster-wide access; scanning namespace '$cur' only (use -Namespace to change)." }
+    return
+  }
+  $default = if ($canAll) { 'all' } else { $cur }
+  [Console]::Error.WriteLine('')
+  [Console]::Error.WriteLine("Kubernetes/OpenShift namespaces ($($script:KFlavor)):")
+  if ($listing.Count -gt 0) {
+    for ($i = 0; $i -lt $shown.Count; $i++) { [Console]::Error.WriteLine(('  {0,3}) {1}' -f ($i + 1), $shown[$i])) }
+    [Console]::Error.WriteLine('  (system namespaces are hidden from this list; type their names to include them)')
+    if ($canAll) { [Console]::Error.WriteLine('    a) all namespaces (cluster-wide, system namespaces skipped)') }
+    else { [Console]::Error.WriteLine('    a) all namespaces you can access (cluster-wide listing is not permitted)') }
+  } else {
+    [Console]::Error.WriteLine("  Your account cannot list namespaces here. Current context namespace: $cur")
+    if (-not $canAll) { [Console]::Error.WriteLine('  (cluster-wide listing is not permitted, so type the namespace(s) you have access to)') }
+  }
+  $reply = Read-Host "Which namespaces? Numbers/names, comma separated [$default]"
+  if (-not $reply) { $reply = $default }
+  $sel = @(); $wantAll = $false
+  foreach ($tok in ($reply -split '[,\s]+' | Where-Object { $_ })) {
+    if ($tok -in 'a', 'all') { $wantAll = $true; continue }
+    if ($tok -match '^\d+$' -and $shown.Count -gt 0) {
+      if ([int]$tok -ge 1 -and [int]$tok -le $shown.Count) { $sel += $shown[[int]$tok - 1] } else { Warn "No namespace number $tok; ignored." }
+    } else { $sel += $tok }
+  }
+  if ($wantAll) { $sel = if ($canAll) { @() } elseif ($shown.Count -gt 0) { $shown } else { @($cur) } }
+  elseif ($sel.Count -eq 0 -and -not $canAll) { $sel = @($cur) }
+  $script:KNs = @($sel)
+}
+
 function Find-K8sWorkloads {
   $kinds = 'deployments,statefulsets,daemonsets'
   if ($script:KFlavor -eq 'openshift') { $kinds += ',deploymentconfigs' }
-  $scopeArgs = if ($Namespace) { @('-n', $Namespace) } else { @('-A') }
   Load-InstrumentationCRs
-  $raw = & $script:K @($script:KArgs) get $kinds @scopeArgs --request-timeout=30s -o json 2>$null
-  if ($LASTEXITCODE -ne 0 -or -not $raw) { Warn 'Could not list workloads (RBAC? try -Namespace).'; return }
-  foreach ($w in (($raw -join "`n") | ConvertFrom-Json).items) {
-    $ns = $w.metadata.namespace
-    if (-not $Namespace -and ($ns -like 'kube-*' -or $ns -eq 'openshift' -or $ns -like 'openshift-*')) { continue }
-    $ann = if ($w.spec.template.metadata.annotations) { ($w.spec.template.metadata.annotations.PSObject.Properties.Name) -join ' ' } else { '' }
-    foreach ($c in $w.spec.template.spec.containers) {
-      $cmd = (@($c.command) + @($c.args) | Where-Object { $_ }) -join ' '
-      $cls = Get-TextClassification $c.image $cmd @($c.env | ForEach-Object { $_.name }) $ann
-      if (-not $cls) { continue }
-      New-ContainerRecord $script:KFlavor "$ns/$($w.metadata.name)/$($c.name)" "$($w.kind)|$ns|$($w.metadata.name)|$($c.name)" '-' $cls "$($c.image) $cmd"
+  $scopes = if ($script:KNs.Count -eq 0) { @(, @('-A')) } else { @($script:KNs | ForEach-Object { , @('-n', $_) }) }
+  foreach ($sc in $scopes) {
+    $raw = & $script:K @($script:KArgs) get $kinds @sc --request-timeout=30s -o json 2>$null
+    if (-not $raw) {
+      if ($script:KNs.Count -eq 0) { Warn 'Cluster-wide listing failed or is not permitted (RBAC); pick namespaces with -Namespace.' }
+      else { Warn "Namespace '$($sc[1])': not found or not permitted; skipped." }
+      continue
+    }
+    foreach ($w in (($raw -join "`n") | ConvertFrom-Json).items) {
+      $ns = $w.metadata.namespace
+      if ($script:KNs.Count -eq 0 -and ($ns -like 'kube-*' -or $ns -eq 'openshift' -or $ns -like 'openshift-*')) { continue }
+      $ann = if ($w.spec.template.metadata.annotations) { ($w.spec.template.metadata.annotations.PSObject.Properties.Name) -join ' ' } else { '' }
+      foreach ($c in $w.spec.template.spec.containers) {
+        $cmd = (@($c.command) + @($c.args) | Where-Object { $_ }) -join ' '
+        $cls = Get-TextClassification $c.image $cmd @($c.env | ForEach-Object { $_.name }) $ann
+        if (-not $cls) { continue }
+        New-ContainerRecord $script:KFlavor "$ns/$($w.metadata.name)/$($c.name)" "$($w.kind)|$ns|$($w.metadata.name)|$($c.name)" '-' $cls "$($c.image) $cmd"
+      }
     }
   }
 }
@@ -451,6 +509,7 @@ function Show-Report($Found, $Avail, $Selected) {
   Say "  Hostname : $env:COMPUTERNAME"
   Say "  OS       : $((Get-CimInstance Win32_OperatingSystem).Caption)"
   Say "  Run as   : $([Security.Principal.WindowsIdentity]::GetCurrent().Name)$(if (-not $isAdmin) { ' - not elevated: module/owner checks may be incomplete' })"
+  if (($Selected -contains 'kubernetes') -or ($Selected -contains 'openshift')) { Say "  Namespaces: $(if ($script:KNs.Count -eq 0) { 'all (non-system)' } else { $script:KNs -join ' ' })" }
   Say "  Scopes   : $($Selected -join ',')  (available: $((@($Avail | ForEach-Object { $_.name })) -join ','))"
 
   Section "Discovered ($(@($Found).Count))"
@@ -609,20 +668,26 @@ function Invoke-Injection($Found) {
 # ------------------------------------------------------------------- main ----
 $avail = @(Find-Targets)
 $selected = @(Select-Targets $avail)
+$k8sSelected = ($selected -contains 'kubernetes') -or ($selected -contains 'openshift')
+if ($k8sSelected) { Select-Namespaces }
+
+# Ask up-front whether already-instrumented processes should appear (default: yes).
+$showInstr = $true
+if ($HideInstrumented) { $showInstr = $false }
+elseif (-not $ShowInstrumented -and -not $Yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+  $reply = Read-Host 'Include processes that are already instrumented in the report? [Y/n]'
+  if ($reply -match '^[Nn]') { $showInstr = $false }
+}
+
 $found = @()
 if ($selected -contains 'host') { $found += @(Find-Processes | Sort-Object pid) }
 if ($selected -contains 'docker') { $found += @(Find-DockerContainers) }
-if ($selected -contains 'kubernetes' -or $selected -contains 'openshift') { $found += @(Find-K8sWorkloads) }
+if ($k8sSelected) { $found += @(Find-K8sWorkloads) }
+
 $script:HiddenInstrumented = 0
-$instr = @($found | Where-Object { $_.state -eq 'instrumented' })
-if ($instr.Count -gt 0) {
-  $show = $true
-  if ($HideInstrumented) { $show = $false }
-  elseif (-not $ShowInstrumented -and -not $Yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
-    $reply = Read-Host "$($instr.Count) already-instrumented process(es) found. Show them in the report? [Y/n]"
-    if ($reply -match '^[Nn]') { $show = $false }
-  }
-  if (-not $show) { $script:HiddenInstrumented = $instr.Count; $found = @($found | Where-Object { $_.state -ne 'instrumented' }) }
+if (-not $showInstr) {
+  $script:HiddenInstrumented = @($found | Where-Object { $_.state -eq 'instrumented' }).Count
+  $found = @($found | Where-Object { $_.state -ne 'instrumented' })
 }
 if ($Json) { [pscustomobject]@{ host = $env:COMPUTERNAME; scopes = ($selected -join ','); processes = $found } | ConvertTo-Json -Depth 6 } else { Show-Report $found $avail $selected }
 if ($Inject) { Invoke-Injection $found }
