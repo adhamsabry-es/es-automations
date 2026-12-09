@@ -893,3 +893,212 @@ es_drain_node() {
     sleep 10; waited=$((waited + 10))
   done
 }
+
+# ------------------------------------------------- Kibana HTTPS (server.ssl) ----
+
+# kibana_gen_selfsigned HOME CN SANS_CSV -> config/certs/kibana.{crt,key}; sets KB_CERT KB_KEY
+kibana_gen_selfsigned() {
+  local home="$1" cn="$2" sans="$3" san="" item cfg dir="$1/config/certs"
+  local -a items
+  command -v openssl >/dev/null 2>&1 || die "openssl is required to generate a certificate."
+  IFS=',' read -ra items <<<"$sans"
+  for item in "${items[@]}"; do
+    item="$(echo "$item" | xargs)"
+    [[ -n "$item" ]] || continue
+    if [[ "$item" =~ ^[0-9.]+$ || "$item" == *:* ]]; then san+="${san:+,}IP:$item"; else san+="${san:+,}DNS:$item"; fi
+  done
+  [[ -n "$san" ]] || san="DNS:localhost"
+  mkdir -p "$dir"
+  cfg="$(mktemp)"
+  printf '[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=%s\n[v3]\nsubjectAltName=%s\n' "$cn" "$san" > "$cfg"
+  ( umask 077
+    openssl req -x509 -newkey rsa:2048 -nodes -days 365 -config "$cfg" \
+      -keyout "$dir/kibana.key" -out "$dir/kibana.crt" >/dev/null 2>&1 ) \
+    || { rm -f "$cfg"; die "openssl failed to generate the certificate."; }
+  rm -f "$cfg"
+  chmod 600 "$dir/kibana.key"
+  KB_CERT="$dir/kibana.crt"; KB_KEY="$dir/kibana.key"
+  info "Generated a self-signed certificate (valid 365 days, SAN: $san): $KB_CERT"
+}
+
+# kibana_enable_https HOME CERT KEY SECRET
+# KEY empty => CERT is a PKCS#12 keystore (it cannot be combined with PEM settings).
+# SECRET (optional) is the key passphrase / keystore password; stored in the Kibana keystore.
+kibana_enable_https() {
+  local home="$1" cert="$2" key="$3" secret="$4" conf="$1/config/kibana.yml"
+  yml_unset "$conf" server.ssl.certificate
+  yml_unset "$conf" server.ssl.key
+  yml_unset "$conf" server.ssl.keystore.path
+  if [[ -n "$key" ]]; then
+    yml_set "$conf" server.ssl.certificate "\"$cert\""
+    yml_set "$conf" server.ssl.key "\"$key\""
+    [[ -n "$secret" ]] && kibana_keystore_add "$home" server.ssl.keyPassphrase "$secret"
+  else
+    yml_set "$conf" server.ssl.keystore.path "\"$cert\""
+    [[ -n "$secret" ]] && kibana_keystore_add "$home" server.ssl.keystore.password "$secret"
+  fi
+  yml_set "$conf" server.ssl.enabled true
+  return 0
+}
+
+# kibana_https_setup HOME MODE(existing|self-signed|disable) -> prompts and applies
+kibana_https_setup() {
+  local home="$1" mode="$2" conf="$1/config/kibana.yml" cert key="" secret sans
+  case "$mode" in
+    existing)
+      ask cert "Certificate file (PEM, or a PKCS#12 .p12/.pfx keystore)" ""
+      [[ -n "$cert" && -r "$cert" ]] || die "Certificate file not found or not readable: ${cert:-<empty>}"
+      cert="$(cd "$(dirname "$cert")" && pwd)/$(basename "$cert")"
+      case "$cert" in
+        *.p12|*.pfx) ;;
+        *) ask key "Private key file (PEM)" ""
+           [[ -n "$key" && -r "$key" ]] || die "Key file not found or not readable: ${key:-<empty>}"
+           key="$(cd "$(dirname "$key")" && pwd)/$(basename "$key")" ;;
+      esac
+      ask_secret secret "Key passphrase / keystore password (only if protected)"
+      kibana_enable_https "$home" "$cert" "$key" "$secret"
+      info "HTTPS enabled with $cert. The Kibana user must be able to read these files."
+      ;;
+    self-signed)
+      ask sans "Hostnames / IPs for the certificate (comma separated)" "$(hostname -f 2>/dev/null || hostname -s),localhost,127.0.0.1"
+      kibana_gen_selfsigned "$home" "${sans%%,*}" "$sans"
+      kibana_enable_https "$home" "$KB_CERT" "$KB_KEY" ""
+      info "HTTPS enabled (testing only: browsers will warn about the self-signed certificate)."
+      ;;
+    disable)
+      yml_set "$conf" server.ssl.enabled false
+      info "HTTPS disabled (certificate settings are kept in kibana.yml)."
+      ;;
+    *) die "Unknown HTTPS mode '$mode' (use existing, self-signed or disable)." ;;
+  esac
+}
+
+# ------------------------------------- Kibana: several instances / load balancer ----
+# Settings that must be identical on every Kibana of one cluster (flat "key: value" lines):
+#   the three encryption keys, xpack.security.authc.*, xpack.security.session.*,
+#   xpack.encryptedSavedObjects.keyRotation.*, and xpack.security.cookieName.
+KB_KEYS="xpack.security.encryptionKey xpack.encryptedSavedObjects.encryptionKey xpack.reporting.encryptionKey"
+KB_SYNC_RE='^xpack\.(security\.(encryptionKey|cookieName|session\.|authc\.)|encryptedSavedObjects\.(encryptionKey|keyRotation\.)|reporting\.encryptionKey)[A-Za-z0-9_.]*:'
+
+# kibana_sync_lines HOME -> the shared-setting lines currently in kibana.yml
+kibana_sync_lines() { grep -E "$KB_SYNC_RE" "$1/config/kibana.yml" 2>/dev/null || true; }
+
+# kibana_apply_sync_lines HOME [strict] -- reads "key: value" lines on stdin and writes them
+# to kibana.yml. With "strict", warns about any of the three keys missing from the input.
+kibana_apply_sync_lines() {
+  local conf="$1/config/kibana.yml" strict="${2:-}" line key val seen=" "
+  while IFS= read -r line; do
+    [[ "$line" =~ ^(xpack\.[A-Za-z0-9_.]+):[[:space:]]*(.*)$ ]] || continue
+    key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+    case " $KB_KEYS " in
+      *" $key "*)
+        [[ "${#val}" -ge 32 ]] || die "$key is shorter than 32 characters; Kibana requires at least 32."
+        seen+="$key " ;;
+    esac
+    yml_set "$conf" "$key" "$val"
+  done
+  if [[ -n "$strict" ]]; then
+    for key in $KB_KEYS; do
+      [[ "$seen" == *" $key "* ]] || info "WARNING: $key was not provided; this host keeps its own value."
+    done
+  fi
+  return 0
+}
+
+# kibana_keys_present HOME -> 0 if any encryption key is already in kibana.yml
+kibana_keys_present() {
+  local k
+  for k in $KB_KEYS; do [[ -n "$(yml_get "$1/config/kibana.yml" "$k")" ]] && return 0; done
+  return 1
+}
+
+# kibana_keys_setup HOME MODE(generate|paste|ssh|show)
+kibana_keys_setup() {
+  local home="$1" mode="$2" k v target remote out rc=0 body nested
+  KB_KEYS_CHANGED=true
+  case "$mode" in
+    generate)
+      # Only generates keys that are not configured yet.
+      kibana_apply_sync_lines "$home" < <( cd "$home" && { ./bin/kibana-encryption-keys generate -q 2>/dev/null || true; } | { grep -E '^xpack\.' || true; } )
+      info "Keys written to kibana.yml. Back them up and copy the SAME keys to every other Kibana instance."
+      ;;
+    paste)
+      info "Paste the keys from an existing instance (input hidden, at least 32 characters). Blank keeps this host's value."
+      if kibana_keys_present "$home"; then
+        confirm "This host already has keys; replacing them makes objects encrypted with the old keys unreadable. Continue?" "y" || { KB_KEYS_CHANGED=false; return 0; }
+      fi
+      for k in $KB_KEYS; do
+        ask_secret v "$k"
+        if [[ -n "$v" ]]; then
+          [[ "${#v}" -ge 32 ]] || die "$k must be at least 32 characters."
+          yml_set "$home/config/kibana.yml" "$k" "$v"
+        fi
+      done
+      ;;
+    ssh)
+      command -v ssh >/dev/null 2>&1 || die "ssh is not installed."
+      ask target "Existing Kibana host (user@host)" ""
+      [[ -n "$target" ]] || die "No host given."
+      ask remote "Path of kibana.yml on that host" "$home/config/kibana.yml"
+      info "Reading the shared settings from $target (you may be asked for an ssh password)..."
+      out="$(ssh "$target" "grep -E '$KB_SYNC_RE' '$remote'; echo '@@NESTED@@'; grep -E '^xpack(\\.security|\\.encryptedSavedObjects|\\.reporting)?:[[:space:]]*\$' '$remote'" 2>&1)" || rc=$?
+      [[ "$rc" -ne 255 ]] || die "ssh to $target failed: $out"
+      body="${out%%@@NESTED@@*}"; nested="${out#*@@NESTED@@}"
+      [[ "$body" == *"xpack."* ]] || die "No encryption keys found in $remote on $target."
+      if [[ -n "${nested//[[:space:]]/}" ]]; then
+        info "WARNING: the source uses nested YAML (xpack: / xpack.security:) for some settings. Only flat 'key: value'"
+        info "lines are copied; copy nested xpack.security.authc / session blocks by hand."
+      fi
+      if kibana_keys_present "$home"; then
+        confirm "This host already has keys; replacing them makes objects encrypted with the old keys unreadable. Continue?" "y" || { KB_KEYS_CHANGED=false; return 0; }
+      fi
+      kibana_apply_sync_lines "$home" strict <<<"$body"
+      info "Copied the shared settings from $target."
+      ;;
+    show)
+      info "These are secrets. Add them to every other Kibana instance of this cluster:"
+      KB_KEYS_CHANGED=false
+      confirm "Print them to the terminal?" "n" || return 0
+      kibana_sync_lines "$home"
+      ;;
+    *) die "Unknown mode '$mode' (use generate, paste, ssh or show)." ;;
+  esac
+}
+
+# kibana_lb_setup HOME -> publicBaseUrl (required), server.host, cookieName, hints
+kibana_lb_setup() {
+  local home="$1" conf="$1/config/kibana.yml" pub="" cur host cookie nhosts scheme port
+  cur="$(yml_get "$conf" server.publicBaseUrl)"
+  info "server.publicBaseUrl: the URL users type (the load balancer). It must be identical on every instance."
+  while [[ ! "$pub" =~ ^https?://[^/]+ ]]; do
+    ask pub "server.publicBaseUrl (e.g. https://kibana.example.com)" "$cur"
+    [[ "$pub" =~ ^https?://[^/]+ ]] || info "It must start with http:// or https:// and include the host."
+    $ASSUME_YES && break
+  done
+  pub="${pub%/}"
+  [[ -n "$pub" ]] && yml_set "$conf" server.publicBaseUrl "\"$pub\""
+
+  cur="$(yml_get "$conf" server.host)"
+  case "$cur" in ""|localhost|127.*|::1) cur="0.0.0.0" ;; esac
+  info "server.host: must be reachable by the load balancer (0.0.0.0 or this host's IP)."
+  ask host "server.host" "$cur"
+  [[ -n "$host" ]] && yml_set "$conf" server.host "\"$host\""
+
+  cur="$(yml_get "$conf" xpack.security.cookieName)"
+  info "xpack.security.cookieName: the same value on every instance of this cluster; use a different value per cluster"
+  info "if you open several load-balanced Kibana clusters in one browser. Blank = Kibana's default."
+  ask cookie "xpack.security.cookieName" "$cur"
+  [[ -n "$cookie" ]] && yml_set "$conf" xpack.security.cookieName "$cookie"
+
+  nhosts="$(list_to_csv "$(yml_get "$conf" elasticsearch.hosts)" | tr ',' '\n' | grep -c . || true)"
+  if [[ "$nhosts" -eq 0 ]]; then
+    info "NOTE: elasticsearch.hosts is not set (Kibana defaults to http://localhost:9200). Set it to all your nodes."
+  elif [[ "$nhosts" -eq 1 ]]; then
+    info "NOTE: only one Elasticsearch host is configured. List all nodes in elasticsearch.hosts so Kibana can fail over."
+  fi
+  scheme="http"; [[ "$(yml_get "$conf" server.ssl.enabled)" == "true" ]] && scheme="https"
+  port="$(yml_get "$conf" server.port)"; port="${port:-5601}"
+  info "Load balancer health check: $scheme://<this-host>:$port/api/status"
+  info "Reminder: every instance must run the same Kibana version and share the same encryption keys / auth settings."
+  return 0
+}

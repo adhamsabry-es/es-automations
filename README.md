@@ -240,8 +240,33 @@ Shared behaviour for Kibana, Logstash and Beats:
 | Reconfigure | `./kibana/reconfigure/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/kibana/reconfigure/linux.sh \| bash` |
 | Uninstall | `./kibana/uninstall/linux.sh` | `curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/kibana/uninstall/linux.sh \| bash` |
 
-- **Install** prompts: version (`9.6.0`), directory, `server.port` (`5601`), `server.host` (`localhost`; use `0.0.0.0` for remote access), `server.name`, `server.publicBaseUrl`, and the connection to Elasticsearch: either an **enrollment token** (`bin/elasticsearch-create-enrollment-token -s kibana`, applied with `kibana-setup`) or manual `elasticsearch.hosts` / username (`kibana_system`) / CA. Passwords go into the **Kibana keystore**, not `kibana.yml`. It can generate the three encryption keys (default yes; back them up) and set the Node.js heap (`config/node.options`).
-- **Reconfigure** can change the server and Elasticsearch connection settings, store a new password or service account token in the keystore, change the Node.js heap, and manage the service.
+- **Install** prompts: version (`9.6.0`), directory, `server.port` (`5601`), `server.host` (`localhost`; use `0.0.0.0` for remote access), `server.name`, `server.publicBaseUrl`, and the connection to Elasticsearch: either an **enrollment token** (`bin/elasticsearch-create-enrollment-token -s kibana`, applied with `kibana-setup`) or manual `elasticsearch.hosts` / username (`kibana_system`) / CA. Passwords go into the **Kibana keystore**, not `kibana.yml`. It can enable **HTTPS for browsers** and set up **several instances behind a load balancer** (both below), generate or copy the three encryption keys (default: generate; back them up) and set the Node.js heap (`config/node.options`).
+- **Reconfigure** can change the server and Elasticsearch connection settings, store a new password or service account token in the keystore, change the Node.js heap, change **HTTPS**, and manage the service.
+
+**HTTPS for browsers (`server.ssl.*`).** Elasticsearch's auto-configuration and the enrollment token secure the Kibana-to-Elasticsearch link only; they do not make Kibana itself serve HTTPS. To turn it on for an existing install, run `./kibana/reconfigure/linux.sh`, answer **yes** to "Change HTTPS settings?" and pick:
+
+| Action | What it does |
+| --- | --- |
+| `existing` | Use your own certificate: a PEM certificate + private key, or a PKCS#12 (`.p12`/`.pfx`) keystore. A key passphrase or keystore password is stored in the Kibana keystore (`server.ssl.keyPassphrase` / `server.ssl.keystore.password`), not in `kibana.yml`. |
+| `self-signed` | Generates `config/certs/kibana.{crt,key}` with `openssl` (valid 365 days, key mode 600, SAN list you choose). For testing only; browsers will warn. |
+| `disable` | Sets `server.ssl.enabled: false` and keeps the certificate settings for later. |
+
+The same choice is offered during install ("HTTPS mode", default `none`). Notes:
+
+- PEM and PKCS#12 settings cannot be combined; the script removes the unused kind when you switch.
+- The user running Kibana must be able to read the certificate and key files.
+- Enabling HTTPS offers to switch `server.publicBaseUrl` from `http://` to `https://`. Kibana calls its own APIs through that URL when it is set, so a stale `http://` value breaks it.
+- Anything that checks Kibana over plain HTTP (health checks, load balancers, bookmarks) must use `https://` afterwards. Kibana restarts to apply the change (the script offers it).
+- Set `server.host` to `0.0.0.0` or the host's IP if browsers connect from other machines.
+
+**Several Kibana instances behind a load balancer.** Per the [Kibana HA guidance](https://www.elastic.co/docs/deploy-manage/production-guidance/kibana-load-balance-traffic), every instance of one cluster must share `xpack.security.encryptionKey`, `xpack.encryptedSavedObjects.encryptionKey`, `xpack.reporting.encryptionKey`, the `xpack.security.authc.*` / `xpack.security.session.*` settings and `keyRotation.decryptionOnlyKeys`, and should use the same `xpack.security.cookieName`, `server.publicBaseUrl` and Kibana version. The scripts automate this:
+
+- **Install:** answer **yes** to "Will this Kibana run behind a load balancer...?" and choose a role.
+  - `first`: generates the shared keys. It then asks for `server.publicBaseUrl` (required, trailing slash removed), `server.host` (default `0.0.0.0`) and `xpack.security.cookieName`.
+  - `additional`: defaults the key step to **`ssh`**, which reads the shared settings from an existing instance (`user@host` and the path of its `kibana.yml`) and writes them locally. You can instead choose `paste` (keys typed hidden, minimum 32 characters, matching Kibana's rule).
+- **Reconfigure** (`./kibana/reconfigure/linux.sh`) has the same actions for an existing install. "Configure this instance for a load balancer?" sets `publicBaseUrl`, `server.host` and `cookieName`. "Change or sync the encryption keys?" offers `generate` (only keys not set yet), `ssh`, `paste` and `show` (prints the shared settings so you can copy them to another instance). Replacing existing keys asks first, because objects encrypted with the old keys become unreadable.
+- **What `ssh` copies:** flat `key: value` lines for the keys above, `cookieName`, `session.*`, `authc.*` and `keyRotation.*`. Nested YAML (an `xpack:` block) is detected and warned about; copy those by hand. `server.name` is never copied, so it stays unique per host.
+- The scripts also print the load balancer health-check URL (`/api/status`) and remind you if only one Elasticsearch host is configured (list all nodes in `elasticsearch.hosts` so Kibana can fail over). They do **not** create or configure the load balancer, keep instances in sync afterwards (repeat a change on every host), or set `server.selfHttp.target` (see the Kibana settings reference; whether your version supports it needs checking, and an unknown setting stops Kibana from starting).
 
 ### Logstash
 
