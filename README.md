@@ -144,6 +144,47 @@ Before stopping a running node, it offers to **drain** it: with the cluster URL 
 
 It then stops any running node (and its systemd service, if any), then asks what to remove. **Data, logs and config are kept by default**; program files are always removed. It can also remove the systemd service (default yes), delete the downloaded archive, and, with `sudo`, remove the `/etc/sysctl.d` and `/etc/security/limits.d` files the installer wrote. Nothing is deleted until you confirm the summary. `--yes` accepts defaults only, so it keeps your data.
 
+## Auto-discovery
+
+Scans a host for running processes that Elastic can observe, tells you what technology each one is (Java, Node.js, Python, .NET, Go, PHP, Ruby, IIS, plus common services such as NGINX, PostgreSQL, Redis, Kafka...) and lists the instrumentation methods that apply (EDOT / Elastic APM agents, Elastic Agent integrations, Universal Profiling), including whether a restart is needed and whether the process is already instrumented. Discovery is **read-only**.
+
+```bash
+./auto-discovery/linux.sh            # sudo shows every process' libraries/environment
+./auto-discovery/linux.sh --json     # machine-readable
+```
+
+```powershell
+.\auto-discovery\windows.ps1         # elevated PowerShell shows every process' modules/owner
+.\auto-discovery\windows.ps1 -Json
+```
+
+or straight from GitHub (Linux):
+
+```bash
+curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/auto-discovery/linux.sh | bash
+```
+
+### Automated injection (Java only)
+
+The JVM is the only runtime Elastic can instrument in place, via `apm-agent-attach-cli` (downloaded from Maven Central and checksum-verified). Every other runtime needs a restart with new flags or packages, so for those the report prints the exact method instead of changing anything.
+
+```bash
+sudo ./auto-discovery/linux.sh --inject \
+  --apm-server-url https://my-apm:8200 --apm-api-key XXXX --environment production
+```
+
+```powershell
+.\auto-discovery\windows.ps1 -Inject -ApmServerUrl https://my-apm:8200 -ApmApiKey XXXX
+```
+
+It asks before each attach (`--yes` / `-Yes` skips the questions). Credentials are passed through a private config file rather than the command line. Notes:
+
+- Attachment is **not persistent**: after a JVM restarts, re-run it or add `-javaagent` permanently.
+- Linux: run as root (the attacher switches to the JVM's user) or as the JVM's own user. Windows: must run as the JVM's own user (SYSTEM services need e.g. `psexec -s`).
+- JVMs inside containers/pods are discovered only if you run the script inside the container; use the [APM Attacher for Kubernetes](https://www.elastic.co/docs/reference/apm/k8s-attacher) for pods.
+- "Attach succeeded" means the attach call completed; the agent can still refuse to start (for instance on JVM tools such as `javac`), so confirm in Kibana under Observability > APM > Services.
+- Limitations: a runtime-attached Java agent is detected on Linux only; Go detection reads the binary for the Go build marker.
+
 ## Rest of the Elastic stack
 
 Kibana, Logstash, Beats and Elastic Agent follow the same conventions as Elasticsearch: an interactive **install**, **reconfigure** and **uninstall** script per component, defaults shown in `[brackets]`, blank = skip, `--yes` to accept defaults, and shared helpers in `libs/linux/common.sh` (downloaded automatically when piped from curl). The common requirements are Linux (`x86_64`/`aarch64`), a regular user with `sudo`, and `wget`, `tar` and `curl`.
