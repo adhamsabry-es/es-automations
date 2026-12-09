@@ -43,6 +43,7 @@ APM_API_KEY=""
 APM_ENV=""
 ATTACH_VERSION="latest"
 ONLY_PIDS=""
+SHOW_INSTR=""       # true | false | empty = ask when some are found (default: show)
 TARGETS=""          # host,docker,kubernetes,openshift,all (empty = ask / host)
 KCONTEXT=""
 NAMESPACE=""
@@ -57,6 +58,8 @@ Discovery (default, read-only):
                            available and a terminal is attached, otherwise host.
   --context <name>         kubectl/oc context to use
   --namespace <ns>         Only this namespace (default: all non-system namespaces)
+  --show-instrumented      Include processes that are already instrumented (default when not asked)
+  --hide-instrumented      Leave out already-instrumented processes
   --json                   Print the report as JSON instead of text
   --pid <pid[,pid...]>     Only look at these host PIDs
 
@@ -77,6 +80,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --json) JSON=true ;;
+    --show-instrumented) SHOW_INSTR=true ;;
+    --hide-instrumented) SHOW_INSTR=false ;;
     --target) TARGETS="${2:-}"; shift ;;
     --context) KCONTEXT="${2:-}"; shift ;;
     --namespace|-n) NAMESPACE="${2:-}"; shift ;;
@@ -579,6 +584,38 @@ discover_k8s() {
   done < "$TMPDIR_AD/k8s.tsv"
 }
 
+# Drops already-instrumented records. Asks first when some were found, unless
+# --show-instrumented / --hide-instrumented was given or there is no terminal.
+HIDDEN_INSTR=0
+choose_instrumented() {
+  local i n=${#R_PID[@]} count=0 reply=""
+  for ((i=0; i<n; i++)); do [[ "${R_STATE[i]}" == "instrumented" ]] && count=$((count+1)); done
+  (( count > 0 )) || return 0
+  if [[ -z "$SHOW_INSTR" ]]; then
+    if ! $ASSUME_YES && { : </dev/tty; } 2>/dev/null; then
+      read -r -p "$count already-instrumented process(es) found. Show them in the report? [Y/n]: " reply </dev/tty >&2 || true
+      [[ "$reply" =~ ^[Nn] ]] && SHOW_INSTR=false || SHOW_INSTR=true
+    else
+      SHOW_INSTR=true
+    fi
+  fi
+  [[ "$SHOW_INSTR" == "false" ]] || return 0
+
+  local N_SCOPE=() N_REF=() N_META=() N_PID=() N_USER=() N_TECH=() N_DETAIL=() N_KIND=() N_STATE=() N_INJ=() N_CMD=()
+  for ((i=0; i<n; i++)); do
+    [[ "${R_STATE[i]}" == "instrumented" ]] && continue
+    N_SCOPE+=("${R_SCOPE[i]}"); N_REF+=("${R_REF[i]}"); N_META+=("${R_META[i]}"); N_PID+=("${R_PID[i]}"); N_USER+=("${R_USER[i]}")
+    N_TECH+=("${R_TECH[i]}"); N_DETAIL+=("${R_DETAIL[i]}"); N_KIND+=("${R_KIND[i]}"); N_STATE+=("${R_STATE[i]}")
+    N_INJ+=("${R_INJ[i]}"); N_CMD+=("${R_CMD[i]}")
+  done
+  HIDDEN_INSTR=$count
+  # ${arr[@]+...} keeps empty arrays safe under `set -u` on bash 3.2/4.3.
+  R_SCOPE=(${N_SCOPE[@]+"${N_SCOPE[@]}"}); R_REF=(${N_REF[@]+"${N_REF[@]}"}); R_META=(${N_META[@]+"${N_META[@]}"})
+  R_PID=(${N_PID[@]+"${N_PID[@]}"}); R_USER=(${N_USER[@]+"${N_USER[@]}"}); R_TECH=(${N_TECH[@]+"${N_TECH[@]}"})
+  R_DETAIL=(${N_DETAIL[@]+"${N_DETAIL[@]}"}); R_KIND=(${N_KIND[@]+"${N_KIND[@]}"}); R_STATE=(${N_STATE[@]+"${N_STATE[@]}"})
+  R_INJ=(${N_INJ[@]+"${N_INJ[@]}"}); R_CMD=(${N_CMD[@]+"${N_CMD[@]}"})
+}
+
 # ---------------------------------------------------------------- reports ----
 state_label() {
   case "$1" in
@@ -614,6 +651,7 @@ report_text() {
   info "Scopes   : ${SELECTED}  (available: $(IFS=,; echo "${AVAIL[*]}"))"
 
   section "Discovered ($n)"
+  (( HIDDEN_INSTR > 0 )) && info "($HIDDEN_INSTR already-instrumented hidden; use --show-instrumented to include them)"
   if (( n == 0 )); then info "Nothing instrumentable found."; return; fi
   printf '  %-11s %-34s %-10s %-14s %-24s %-20s %s\n' SCOPE "PID / NAME" USER TECH DETAIL STATE INJECTABLE
   for ((i=0; i<n; i++)); do
@@ -818,6 +856,7 @@ choose_targets
 in_list "$SELECTED" host && discover_host
 in_list "$SELECTED" docker && discover_docker
 { in_list "$SELECTED" kubernetes || in_list "$SELECTED" openshift; } && discover_k8s
+choose_instrumented
 if $JSON; then report_json; else report_text; fi
 $INJECT && run_injection
 exit 0

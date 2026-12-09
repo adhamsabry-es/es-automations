@@ -170,6 +170,10 @@ or straight from GitHub (Linux; use `macos.sh` on a Mac):
 curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/auto-discovery/linux.sh | bash
 ```
 
+### Already-instrumented processes
+
+Processes that already run an Elastic/OTel agent are reported as "already instrumented". If any are found and you are at a terminal, you are asked whether to show them; use `--show-instrumented` / `--hide-instrumented` (`-ShowInstrumented` / `-HideInstrumented` on Windows) to skip the question. Without a terminal they are shown.
+
 ### Where discovery runs: host, Docker, Kubernetes, OpenShift
 
 Besides the host, the scripts detect a working `docker` client and a reachable Kubernetes or OpenShift cluster (`kubectl` / `oc`). If more than one place is available and you are at a terminal, you are asked where to run discovery (host, docker, kubernetes, openshift, or all). Without a terminal it defaults to the host and tells you what else was found.

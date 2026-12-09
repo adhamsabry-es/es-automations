@@ -9,6 +9,8 @@
 .EXAMPLE
   .\auto-discovery\windows.ps1 -Json           # machine-readable report
 .EXAMPLE
+  .\auto-discovery\windows.ps1 -HideInstrumented           # skip already-instrumented processes
+.EXAMPLE
   .\auto-discovery\windows.ps1 -Target docker,kubernetes   # choose where to discover
 .EXAMPLE
   .\auto-discovery\windows.ps1 -Inject -ApmServerUrl https://my-apm:8200 -ApmApiKey XXXX
@@ -29,6 +31,8 @@
 [CmdletBinding()]
 param(
   [switch]$Json,
+  [switch]$ShowInstrumented,   # include already-instrumented processes (default when not asked)
+  [switch]$HideInstrumented,   # leave them out
   [ValidateSet('host', 'docker', 'kubernetes', 'openshift', 'all')][string[]]$Target,
   [string]$Context,
   [string]$Namespace,
@@ -450,6 +454,7 @@ function Show-Report($Found, $Avail, $Selected) {
   Say "  Scopes   : $($Selected -join ',')  (available: $((@($Avail | ForEach-Object { $_.name })) -join ','))"
 
   Section "Discovered ($(@($Found).Count))"
+  if ($script:HiddenInstrumented -gt 0) { Say "  ($($script:HiddenInstrumented) already-instrumented hidden; use -ShowInstrumented to include them)" }
   if (-not $Found) { Say '  Nothing instrumentable found.'; return }
   $fmt = '  {0,-11} {1,-34} {2,-14} {3,-17} {4,-26} {5,-20} {6}'
   Say ($fmt -f 'SCOPE', 'PID / NAME', 'USER', 'TECH', 'DETAIL', 'STATE', 'INJECTABLE')
@@ -608,6 +613,17 @@ $found = @()
 if ($selected -contains 'host') { $found += @(Find-Processes | Sort-Object pid) }
 if ($selected -contains 'docker') { $found += @(Find-DockerContainers) }
 if ($selected -contains 'kubernetes' -or $selected -contains 'openshift') { $found += @(Find-K8sWorkloads) }
+$script:HiddenInstrumented = 0
+$instr = @($found | Where-Object { $_.state -eq 'instrumented' })
+if ($instr.Count -gt 0) {
+  $show = $true
+  if ($HideInstrumented) { $show = $false }
+  elseif (-not $ShowInstrumented -and -not $Yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+    $reply = Read-Host "$($instr.Count) already-instrumented process(es) found. Show them in the report? [Y/n]"
+    if ($reply -match '^[Nn]') { $show = $false }
+  }
+  if (-not $show) { $script:HiddenInstrumented = $instr.Count; $found = @($found | Where-Object { $_.state -ne 'instrumented' }) }
+}
 if ($Json) { [pscustomobject]@{ host = $env:COMPUTERNAME; scopes = ($selected -join ','); processes = $found } | ConvertTo-Json -Depth 6 } else { Show-Report $found $avail $selected }
 if ($Inject) { Invoke-Injection $found }
 exit 0
