@@ -153,12 +153,18 @@ Scans a host for running processes that Elastic can observe, tells you what tech
 ./auto-discovery/linux.sh --json     # machine-readable
 ```
 
+```bash
+./auto-discovery/macos.sh            # same options; sudo shows every process
+```
+
+`linux.sh` and `macos.sh` are thin entry points for the shared [unix.sh](auto-discovery/unix.sh), which falls back to downloading it when run through `curl | bash`. On macOS there is no `/proc`, so processes are identified from `ps` (executable and arguments only): no loaded-library checks, no detection of a runtime-attached Java agent, and the Linux-only eBPF options (Universal Profiling, EDOT Go) are not offered for the host. Docker, Kubernetes/OpenShift discovery and Java injection work the same. Bash 3.2 (the macOS default) is supported.
+
 ```powershell
 .\auto-discovery\windows.ps1         # elevated PowerShell shows every process' modules/owner
 .\auto-discovery\windows.ps1 -Json
 ```
 
-or straight from GitHub (Linux):
+or straight from GitHub (Linux; use `macos.sh` on a Mac):
 
 ```bash
 curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/auto-discovery/linux.sh | bash
@@ -202,10 +208,10 @@ sudo ./auto-discovery/linux.sh --inject --target host,docker \
 Notes:
 
 - Host and docker attachment is **not persistent**: after a JVM or container restarts, re-run it or add `-javaagent` permanently. Credentials go through a private config file, not the command line.
-- Linux host: run as root (the attacher switches to the JVM's user) or as the JVM's own user. Windows host: must run as the JVM's own user (SYSTEM services need e.g. `psexec -s`).
+- Linux/macOS host: run as root (the attacher switches to the JVM's user) or as the JVM's own user. Windows host: must run as the JVM's own user (SYSTEM services need e.g. `psexec -s`).
 - Kubernetes injection only changes workloads in namespaces with an `Instrumentation` resource; the intake URL and credentials live in that resource, so `--apm-server-url` is not used there.
 - "Attach succeeded" means the attach call completed; the agent can still refuse to start (for instance on JVM tools such as `javac`), so confirm in Kibana under Observability > APM > Services.
-- Limitations: a runtime-attached Java agent is detected on Linux hosts only; Go detection reads the binary for the Go build marker.
+- Limitations: a runtime-attached Java agent is detected on Linux hosts only (not macOS or Windows); Go detection reads the binary for the Go build marker.
 
 ## Rest of the Elastic stack
 
