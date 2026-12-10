@@ -336,7 +336,7 @@ ensure_archive() {
     wget -c "$url"
     wget -c "$url.sha512"
     sha_check "$file.sha512"
-    tar -xzf "$file" )
+    tar -xzf "$file" 2> >(grep -v "Ignoring unknown extended header keyword" >&2 || true) )
   info "Extracted to $home"
 }
 

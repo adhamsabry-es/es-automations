@@ -63,7 +63,7 @@ else
     wget -c "$URL"
     wget -c "${URL}.sha512"
     sha_check "${ARCHIVE}.sha512"
-    tar -xzf "$ARCHIVE"
+    tar -xzf "$ARCHIVE" 2> >(grep -v "Ignoring unknown extended header keyword" >&2 || true)
   )
   info "Extracted to $ES_HOME"
 fi
