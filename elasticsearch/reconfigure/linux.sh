@@ -163,7 +163,10 @@ if confirm "Enable / reconfigure security?" "n"; then
       DEF_HOST="$(hostname -f 2>/dev/null || hostname)"
       NH="$(yml_get "$YML" network.host)"
       DEF_IP="127.0.0.1"
-      [[ "$NH" =~ ^[0-9.]+$ && "$NH" != "0.0.0.0" ]] && DEF_IP="127.0.0.1,$NH"
+      # every address of this host: the CLI tools connect to the publish address, so it must be in the cert
+      for ip in $(hostname -I 2>/dev/null || true) "$NH"; do
+        [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$ip" != "0.0.0.0" && ",$DEF_IP," != *",$ip,"* ]] && DEF_IP="$DEF_IP,$ip"
+      done
       ask CERT_NAME "Node name for the certificate" "$(yml_get "$YML" node.name || true)"
       CERT_NAME="${CERT_NAME:-${DEF_HOST%%.*}}"
       ask CERT_DNS "DNS names (comma separated)" "$DEF_HOST,localhost"
@@ -367,7 +370,7 @@ if $RUNNING; then
     DO_STOP=true
   else
     info "Changes take effect the next time Elasticsearch restarts."
-    $SEC_NEW && info "After restarting, set passwords: $ES_HOME/bin/elasticsearch-reset-password -u elastic -a -b"
+    $SEC_NEW && info "After restarting, set passwords: $ES_HOME/bin/elasticsearch-reset-password -u elastic -a -b --url ${SEC_URL:-https://localhost:9200}"
     $MOVE_DATA && info "Data was NOT moved (node still running). Move $OLD_DATA to $NEW_DATA after stopping it."
     exit 0
   fi
@@ -406,9 +409,10 @@ if $SEC_NEW; then
   section "Set passwords (security was enabled)"
   PORT="$(yml_get "$YML" http.port)"; PORT="${PORT:-9200}"
   SCHEME=http; [[ "${SEC_HTTPS:-n}" == "y" ]] && SCHEME=https
+  SEC_URL="$SCHEME://localhost:$PORT"
   if [[ -z "$(find_es_pids "$ES_HOME" "$PID_FILE")" ]] && ! { [[ -n "$SERVICE_NAME" ]] && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; }; then
     info "Elasticsearch is not running. After starting it, run:"
-    info "  $ES_HOME/bin/elasticsearch-reset-password -u elastic -a -b"
+    info "  $ES_HOME/bin/elasticsearch-reset-password -u elastic -a -b --url ${SEC_URL:-https://localhost:9200}"
   else
     info "Waiting for Elasticsearch on port $PORT ..."
     UP=false
@@ -429,7 +433,7 @@ if $SEC_NEW; then
         done
       fi
     else
-      info "Node did not answer in time. Later run: $ES_HOME/bin/elasticsearch-reset-password -u elastic -a -b"
+      info "Node did not answer in time. Later run: $ES_HOME/bin/elasticsearch-reset-password -u elastic -a -b --url ${SEC_URL:-https://localhost:9200}"
     fi
   fi
   info "Clients (Kibana, Beats, Logstash) must now use credentials$( [[ "$SCHEME" == https ]] && echo ' and trust the CA' )."
