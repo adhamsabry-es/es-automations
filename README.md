@@ -4,6 +4,9 @@ I am using this repo as a base-line for work that I do and I need to automate du
 
 ## Docker
 
+<details>
+<summary>Install</summary>
+
 To install docker on a freshly installed Ubuntu:
 
 ```bash
@@ -16,9 +19,24 @@ or
 curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/docker/ubuntu/install.sh | bash
 ```
 
+</details>
+
 ## Elasticsearch
 
 Interactive installer for Elasticsearch from the Linux archive (`.tar.gz`), following the [official guide](https://www.elastic.co/docs/deploy-manage/deploy/self-managed/install-elasticsearch-from-archive-on-linux-macos).
+
+<details>
+<summary>Requirements</summary>
+
+### Requirements
+
+- Linux (`x86_64` or `aarch64`), run as a **regular user**. Elasticsearch refuses to run as root; `sudo` is requested only for system settings.
+- `wget`, `tar` and `curl`.
+
+</details>
+
+<details>
+<summary>Install</summary>
 
 ### Usage
 
@@ -42,10 +60,10 @@ To accept every default without prompting, pass `--yes`:
 curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/elasticsearch/install/linux.sh | bash -s -- --yes
 ```
 
-### Requirements
+</details>
 
-- Linux (`x86_64` or `aarch64`), run as a **regular user**. Elasticsearch refuses to run as root; `sudo` is requested only for system settings.
-- `wget`, `tar` and `curl`.
+<details>
+<summary>How prompts works</summary>
 
 ### How prompts work
 
@@ -75,6 +93,11 @@ Notes:
 - In foreground mode the `elastic` password and enrollment token print on first start. In daemon mode, run `bin/elasticsearch-reset-password -u elastic` and `bin/elasticsearch-create-enrollment-token -s kibana`.
 - When piped from curl, the script downloads its shared helpers from `libs/linux/common.sh` in the same repo. Set `ES_AUTOMATIONS_RAW_URL` to use a different branch or fork.
 
+</details>
+
+<details>
+<summary>Joining an existing cluster</summary>
+
 ### Joining an existing cluster
 
 Answer **yes** to "Join an existing cluster?" to add this machine as another node of a running, security-enabled cluster. It uses an [enrollment token](https://www.elastic.co/docs/deploy-manage/maintenance/add-and-remove-elasticsearch-nodes), so certificates and discovery settings are configured for you.
@@ -95,6 +118,13 @@ What changes in join mode:
 - The joined node uses the cluster's existing `elastic` password; no new one is generated. Check it joined with `GET _cat/nodes?v`.
 
 Network requirements: the new node must reach the existing node on 9200 (enrollment) and 9300 (transport), and the existing node must listen on a non-loopback address.
+
+</details>
+
+</details>
+
+<details>
+<summary>Reconfigure</summary>
 
 ### Reconfigure
 
@@ -121,10 +151,16 @@ It finds the install the same way the uninstaller does (install record, then `./
 
 Notes:
 
-- Only the listed keys are edited, in place; other lines are untouched. A timestamped backup (`elasticsearch.yml.bak.*`) is made before editing. `xpack.security.*` is never touched, since auto-configuration manages it.
+- Only the listed keys are edited, in place; other lines are untouched. A timestamped backup (`elasticsearch.yml.bak.*`) is made before editing. `xpack.security.*` is only touched by the Security section below.
+- **Enable security on an existing node.** Answer **yes** to "Enable / reconfigure security?". The script either generates a CA (`config/certs/elastic-stack-ca.p12`) and a node certificate with `elasticsearch-certutil` (asking for DNS names, IPs, validity and an optional password, stored in the Elasticsearch keystore), or uses a PKCS#12 file you provide. It then sets `xpack.security.enabled`, transport TLS (`verification_mode: certificate`) and, optionally, HTTPS. After the restart it can reset and print the `elastic` and `kibana_system` passwords. In a multi-node cluster enable security on **every** node using certificates from the **same CA** (copy `elastic-stack-ca.p12` to the other nodes and run the section there); then update Kibana, Beats and Logstash to use https, credentials and the CA.
 - Changes apply on restart. If a node is running, the script offers to restart it (via the service if there is one, otherwise as a background process).
 - If you change `path.data`, it offers to stop the node and move the existing data to the new location.
 - If you change system limits and a service exists, it offers to regenerate the unit so the new limits apply.
+
+</details>
+
+<details>
+<summary>Uninstall</summary>
 
 ### Uninstall
 
@@ -144,9 +180,16 @@ Before stopping a running node, it offers to **drain** it: with the cluster URL 
 
 It then stops any running node (and its systemd service, if any), then asks what to remove. **Data, logs and config are kept by default**; program files are always removed. It can also remove the systemd service (default yes), delete the downloaded archive, and, with `sudo`, remove the `/etc/sysctl.d` and `/etc/security/limits.d` files the installer wrote. Nothing is deleted until you confirm the summary. `--yes` accepts defaults only, so it keeps your data.
 
+</details>
+
 ## Auto-discovery
 
 Scans a host for running processes that Elastic can observe, tells you what technology each one is (Java, Node.js, Python, .NET, Go, PHP, Ruby, IIS, plus common services such as NGINX, PostgreSQL, Redis, Kafka...) and lists the instrumentation methods that apply (EDOT / Elastic APM agents, Elastic Agent integrations, Universal Profiling), including whether a restart is needed and whether the process is already instrumented. Discovery is **read-only**.
+
+<details>
+<summary>Usage</summary>
+
+### Usage
 
 ```bash
 ./auto-discovery/linux.sh            # sudo shows every process' libraries/environment
@@ -164,15 +207,31 @@ Scans a host for running processes that Elastic can observe, tells you what tech
 .\auto-discovery\windows.ps1 -Json
 ```
 
-or straight from GitHub (Linux; use `macos.sh` on a Mac):
+or straight from GitHub (Linux):
 
 ```bash
 curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/auto-discovery/linux.sh | bash
 ```
 
+Use `macos.sh` on a Mac
+
+```bash
+curl -o- https://raw.githubusercontent.com/adhamsabry-es/es-automations/refs/heads/main/auto-discovery/macos.sh | bash
+```
+
+</details>
+
+<details>
+<summary>Already-instrumented processes</summary>
+
 ### Already-instrumented processes
 
 Processes that already run an Elastic/OTel agent are reported as "already instrumented". At a terminal you are asked up-front whether to include them (together with the scope and namespace questions); use `--show-instrumented` / `--hide-instrumented` (`-ShowInstrumented` / `-HideInstrumented` on Windows) to skip the question. Without a terminal they are shown.
+
+</details>
+
+<details>
+<summary>host, Docker, Kubernetes, OpenShift</summary>
 
 ### Where discovery runs: host, Docker, Kubernetes, OpenShift
 
@@ -193,6 +252,11 @@ Besides the host, the scripts detect a working `docker` client and a reachable K
 - **Deep inspection** (`--deep` / `-Deep`, or answer `y` when asked; `--no-deep` / `-NoDeep` to never ask): execs a read-only probe (`sh` reading `/proc`) inside each container to see its real processes, loaded runtime libraries and agent env/files. It needs `exec` permission and a shell in the image, shows up in audit logs, and falls back to image/spec detection per container when unavailable. Default is off.
 - All discovery is read-only (`get` / `inspect` / `ps`, plus `exec` only with deep inspection).
 
+</details>
+
+<details>
+<summary>Automated injection</summary>
+
 ### Automated injection
 
 | Scope | What `--inject` / `-Inject` does | Restart |
@@ -212,13 +276,18 @@ sudo ./auto-discovery/linux.sh --inject --target host,docker \
 .\auto-discovery\windows.ps1 -Inject -Target host -ApmServerUrl https://my-apm:8200 -ApmApiKey XXXX
 ```
 
-Notes:
+</details>
+
+<details>
+<summary>Notes</summary>
 
 - Host and docker attachment is **not persistent**: after a JVM or container restarts, re-run it or add `-javaagent` permanently. Credentials go through a private config file, not the command line.
 - Linux/macOS host: run as root (the attacher switches to the JVM's user) or as the JVM's own user. Windows host: must run as the JVM's own user (SYSTEM services need e.g. `psexec -s`).
 - Kubernetes injection needs an `Instrumentation` resource somewhere in the cluster (the workload's own namespace is preferred); the intake URL and credentials live in that resource, so `--apm-server-url` is not used there.
 - "Attach succeeded" means the attach call completed; the agent can still refuse to start (for instance on JVM tools such as `javac`), so confirm in Kibana under Observability > APM > Services.
 - Limitations: a runtime-attached Java agent is detected on Linux hosts only (not macOS or Windows); Go detection reads the binary for the Go build marker.
+
+</details>
 
 ## Rest of the Elastic stack
 

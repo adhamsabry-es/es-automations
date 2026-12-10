@@ -104,7 +104,7 @@ section "Node & cluster settings (elasticsearch.yml)"
 if confirm "Change elasticsearch.yml settings?" "n"; then
   info "Enter keeps the current value, a new value replaces it, '-' removes the setting."
   info "node.roles / discovery.seed_hosts / cluster.initial_master_nodes: comma separated."
-  info "xpack.security.* is managed by Elasticsearch auto-configuration and is not touched here."
+  info "xpack.security.* is handled in the separate Security section below."
   cp -p "$YML" "$YML.bak.$(date +%Y%m%d%H%M%S)"
   info "Backed up the current file next to it (elasticsearch.yml.bak.*)."
   reconf_yml cluster.name
@@ -125,6 +125,113 @@ if confirm "Change elasticsearch.yml settings?" "n"; then
     rk="PATH_$(printf '%s' "${k#path.}" | tr a-z A-Z)"
     if [[ -n "$v" ]]; then env_set "$RECORD_FILE" "$rk" "$v"; else kv_unset "$RECORD_FILE" "$rk" "="; fi
   done
+fi
+
+# ---------------------------------------------------------- 2b. security ----
+
+SEC_NEW=false          # security was switched on in this run -> set passwords after restart
+CERT_DIR="$CONF_DIR/certs"
+
+section "Security (authentication + TLS)"
+SEC_ENABLED="$(yml_get "$YML" xpack.security.enabled)"
+info "xpack.security.enabled:            ${SEC_ENABLED:-<unset>}"
+info "xpack.security.transport.ssl:      $(yml_get "$YML" xpack.security.transport.ssl.enabled)"
+info "xpack.security.http.ssl:           $(yml_get "$YML" xpack.security.http.ssl.enabled)"
+[[ -d "$CERT_DIR" ]] && info "Certificates directory:            $CERT_DIR"
+
+if [[ "$SEC_ENABLED" == "true" ]]; then
+  info "Security is already enabled. Re-running this section replaces the TLS settings."
+fi
+info "Enabling security needs a restart. In a multi-node cluster enable it on ALL nodes"
+info "with certificates signed by the SAME CA, otherwise the nodes cannot talk to each other."
+if confirm "Enable / reconfigure security?" "n"; then
+  ES_PATH_CONF="$CONF_DIR"; export ES_PATH_CONF
+  ask SEC_SRC "Certificates: generate new (CA + node cert) or use existing PKCS#12 file (generate/existing)" "generate"
+  P12=""; P12_PASS=""
+  case "$SEC_SRC" in
+    existing)
+      ask P12 "Path to the node certificate (.p12, contains cert + key + CA)" ""
+      [[ -f "$P12" ]] || die "File not found: $P12"
+      ask_secret P12_PASS "Password of that file"
+      ;;
+    generate)
+      command -v unzip >/dev/null 2>&1 || true
+      DEF_HOST="$(hostname -f 2>/dev/null || hostname)"
+      NH="$(yml_get "$YML" network.host)"
+      DEF_IP="127.0.0.1"
+      [[ "$NH" =~ ^[0-9.]+$ && "$NH" != "0.0.0.0" ]] && DEF_IP="127.0.0.1,$NH"
+      ask CERT_NAME "Node name for the certificate" "$(yml_get "$YML" node.name || true)"
+      CERT_NAME="${CERT_NAME:-${DEF_HOST%%.*}}"
+      ask CERT_DNS "DNS names (comma separated)" "$DEF_HOST,localhost"
+      ask CERT_IPS "IP addresses (comma separated)" "$DEF_IP"
+      ask CERT_DAYS "Certificate validity in days" "3650"
+      ask_secret P12_PASS "Password to protect the node certificate"
+      mkdir -p "$CERT_DIR"; chmod 700 "$CERT_DIR"
+      CA_P12="$CERT_DIR/elastic-stack-ca.p12"
+      CT="$ES_HOME/bin/elasticsearch-certutil"
+      if [[ -f "$CA_P12" ]]; then
+        info "Reusing existing CA: $CA_P12 (blank CA password)"
+      else
+        "$CT" ca --silent --days "$CERT_DAYS" --out "$CA_P12" --pass "" >/dev/null
+        info "Created CA: $CA_P12 (copy it to other nodes to issue their certs; keep it private)"
+      fi
+      NODE_P12="$CERT_DIR/$CERT_NAME.p12"
+      [[ -f "$NODE_P12" ]] && mv -f "$NODE_P12" "$NODE_P12.bak.$(date +%Y%m%d%H%M%S)"
+      args=(cert --silent --ca "$CA_P12" --ca-pass "" --days "$CERT_DAYS" --name "$CERT_NAME" --out "$NODE_P12" --pass "$P12_PASS")
+      [[ -n "$CERT_DNS" ]] && args+=(--dns "$CERT_DNS")
+      [[ -n "$CERT_IPS" ]] && args+=(--ip "$CERT_IPS")
+      "$CT" "${args[@]}" >/dev/null
+      chmod 600 "$NODE_P12" "$CA_P12"
+      P12="$NODE_P12"
+      info "Created node certificate: $NODE_P12"
+      ;;
+    *) die "Unknown choice '$SEC_SRC'." ;;
+  esac
+
+  ask_yes_https="y"
+  confirm "Also enable HTTPS on the REST layer (port $(yml_get "$YML" http.port || true))? Recommended" "y" || ask_yes_https="n"
+
+  cp -p "$YML" "$YML.bak.$(date +%Y%m%d%H%M%S)"
+  KS="$ES_HOME/bin/elasticsearch-keystore"
+  [[ -f "$CONF_DIR/elasticsearch.keystore" ]] || "$KS" create >/dev/null 2>&1 || true
+  # P12 inside the config dir is stored relative to it
+  P12_REF="$P12"
+  [[ "$P12" == "$CONF_DIR/"* ]] && P12_REF="${P12#"$CONF_DIR"/}"
+  if [[ "$P12" != "$CONF_DIR/"* ]]; then
+    mkdir -p "$CERT_DIR"; cp -p "$P12" "$CERT_DIR/"
+    chmod 600 "$CERT_DIR/$(basename "$P12")"
+    P12_REF="certs/$(basename "$P12")"
+  fi
+
+  yml_set "$YML" xpack.security.enabled true
+  yml_set "$YML" xpack.security.transport.ssl.enabled true
+  yml_set "$YML" xpack.security.transport.ssl.verification_mode certificate
+  yml_set "$YML" xpack.security.transport.ssl.keystore.path "$P12_REF"
+  yml_set "$YML" xpack.security.transport.ssl.truststore.path "$P12_REF"
+  scopes=(transport)
+  if [[ "$ask_yes_https" == "y" ]]; then
+    yml_set "$YML" xpack.security.http.ssl.enabled true
+    yml_set "$YML" xpack.security.http.ssl.keystore.path "$P12_REF"
+    scopes+=(http)
+  else
+    yml_set "$YML" xpack.security.http.ssl.enabled false
+    yml_unset "$YML" xpack.security.http.ssl.keystore.path
+  fi
+  for sc in "${scopes[@]}"; do
+    for kind in keystore truststore; do
+      [[ "$sc" == http && $kind == truststore ]] && continue
+      key="xpack.security.$sc.ssl.$kind.secure_password"
+      "$KS" remove "$key" >/dev/null 2>&1 || true
+      if [[ -n "$P12_PASS" ]]; then
+        printf '%s' "$P12_PASS" | "$KS" add -x -f "$key" >/dev/null
+      fi
+    done
+  done
+  info "Wrote xpack.security.* settings to $YML"
+  [[ -n "$P12_PASS" ]] && info "Certificate password stored in the Elasticsearch keystore."
+  SEC_HTTPS="$ask_yes_https"
+  SEC_NEW=true
+  CHANGED=true
 fi
 
 # ------------------------------------------------------------ 3. JVM heap ----
@@ -256,6 +363,7 @@ if $RUNNING; then
     DO_STOP=true
   else
     info "Changes take effect the next time Elasticsearch restarts."
+    $SEC_NEW && info "After restarting, set passwords: $ES_HOME/bin/elasticsearch-reset-password -u elastic -a -b"
     $MOVE_DATA && info "Data was NOT moved (node still running). Move $OLD_DATA to $NEW_DATA after stopping it."
     exit 0
   fi
@@ -288,6 +396,42 @@ else
   START="cd $ES_HOME && ./bin/elasticsearch"
   [[ -n "$SERVICE_NAME" ]] && START="sudo systemctl start $SERVICE_NAME"
   info "Elasticsearch is not running. Start it with: $START"
+fi
+
+if $SEC_NEW; then
+  section "Set passwords (security was enabled)"
+  PORT="$(yml_get "$YML" http.port)"; PORT="${PORT:-9200}"
+  SCHEME=http; [[ "${SEC_HTTPS:-n}" == "y" ]] && SCHEME=https
+  if [[ -z "$(find_es_pids "$ES_HOME" "$PID_FILE")" ]] && ! { [[ -n "$SERVICE_NAME" ]] && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; }; then
+    info "Elasticsearch is not running. After starting it, run:"
+    info "  $ES_HOME/bin/elasticsearch-reset-password -u elastic -a -b"
+  else
+    info "Waiting for Elasticsearch on port $PORT ..."
+    UP=false
+    if [[ "$SCHEME" == https ]]; then
+      wait_for_https "$PORT" 90 && UP=true
+    else
+      for _ in $(seq 30); do
+        curl -s -o /dev/null --max-time 3 "http://localhost:$PORT" && { UP=true; break; }
+        sleep 3
+      done
+    fi
+    if $UP; then
+      if confirm "Reset the 'elastic' (and 'kibana_system') passwords now and print them?" "y"; then
+        for u in elastic kibana_system; do
+          out="$("$ES_HOME/bin/elasticsearch-reset-password" -u "$u" -a -b -s --url "$SCHEME://localhost:$PORT" 2>&1)" \
+            && info "$u password: $(printf '%s' "$out" | tail -n1)" \
+            || info "Could not reset $u: $out"
+        done
+      fi
+    else
+      info "Node did not answer in time. Later run: $ES_HOME/bin/elasticsearch-reset-password -u elastic -a -b"
+    fi
+  fi
+  info "Clients (Kibana, Beats, Logstash) must now use credentials$( [[ "$SCHEME" == https ]] && echo ' and trust the CA' )."
+  [[ "$SCHEME" == https ]] && info "CA to trust: extract with: openssl pkcs12 -in ${CERT_DIR}/elastic-stack-ca.p12 -nokeys -passin pass: -out ca.crt"
+  info "Update Kibana with: kibana/reconfigure/linux.sh (https hosts, kibana_system user + keystore password, CA)."
+  info "Other nodes: copy $CERT_DIR/elastic-stack-ca.p12 there and run this section on each (same CA)."
 fi
 
 section "Done"
