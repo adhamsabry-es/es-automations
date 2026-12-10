@@ -127,6 +127,10 @@ if confirm "Change elasticsearch.yml settings?" "n"; then
   done
 fi
 
+# -------------------------------------------------------- 2a. discovery ----
+# Catches the "default discovery settings are unsuitable" bootstrap failure.
+if es_discovery_check "$YML"; then $ES_DISCOVERY_FIXED && CHANGED=true; fi
+
 # ---------------------------------------------------------- 2b. security ----
 
 SEC_NEW=false          # security was switched on in this run -> set passwords after restart

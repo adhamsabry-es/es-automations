@@ -1102,3 +1102,35 @@ kibana_lb_setup() {
   info "Reminder: every instance must run the same Kibana version and share the same encryption keys / auth settings."
   return 0
 }
+
+# es_discovery_check ELASTICSEARCH_YML
+# A non-loopback network.host turns on the bootstrap checks, which refuse to start a node
+# without discovery settings. Offers to add them. Sets ES_DISCOVERY_FIXED=true when it did.
+ES_DISCOVERY_FIXED=false
+es_discovery_check() {
+  local yml="$1" host name roles choice
+  host="$(yml_get "$yml" network.host)"
+  [[ -n "$host" ]] || host="$(yml_get "$yml" http.host)"
+  case "$host" in ""|_local_|localhost|127.*|::1|"[::1]"|_loopback_) return 0 ;; esac
+  [[ -n "$(yml_get "$yml" discovery.seed_hosts)" || -n "$(yml_get "$yml" discovery.seed_providers)" \
+     || -n "$(yml_get "$yml" cluster.initial_master_nodes)" || -n "$(yml_get "$yml" discovery.type)" ]] && return 0
+  info "WARNING: network.host is $host but no discovery settings are configured."
+  info "Elasticsearch will REFUSE to start (bootstrap check: discovery configuration)."
+  name="$(yml_get "$yml" node.name)"
+  roles="$(yml_get "$yml" node.roles)"
+  [[ -n "$roles" && "$roles" != *data* ]] && info "Note: node.roles is $roles (no data role); a single-node setup needs master+data."
+  info "  single-node : standalone node (discovery.type: single-node)"
+  info "  bootstrap   : first node of a new multi-node cluster (cluster.initial_master_nodes = this node)"
+  info "  skip        : leave as is"
+  ask choice "Fix now (single-node/bootstrap/skip)" "single-node"
+  case "$choice" in
+    single-node) yml_set "$yml" discovery.type single-node ;;
+    bootstrap)
+      [[ -n "$name" ]] || { ask name "node.name (needed for cluster.initial_master_nodes)" "$(hostname -s)"; yml_set "$yml" node.name "$name"; }
+      yml_set "$yml" cluster.initial_master_nodes "[\"$name\"]"
+      info "Other nodes should set discovery.seed_hosts to this node's address." ;;
+    *) return 0 ;;
+  esac
+  ES_DISCOVERY_FIXED=true
+  info "Added discovery settings to $yml"
+}

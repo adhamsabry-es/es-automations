@@ -179,6 +179,9 @@ if [[ ${#YML_LINES[@]} -gt 0 ]]; then
   info "Updated $CONF_DIR/elasticsearch.yml"
 fi
 
+# A non-loopback network.host without discovery settings fails the bootstrap checks.
+if ! $JOIN; then es_discovery_check "$CONF_DIR/elasticsearch.yml" || true; fi
+
 if [[ -n "$HEAP" ]]; then
   mkdir -p "$CONF_DIR/jvm.options.d"
   printf -- '-Xms%s\n-Xmx%s\n' "$HEAP" "$HEAP" > "$CONF_DIR/jvm.options.d/heap.options"
